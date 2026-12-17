@@ -1,0 +1,37 @@
+severity = 4
+verbose  = 8
+theme    = core
+
+# Modern Perl 5.36+ enables strict and warnings implicitly via `use v5.36;`
+[-TestingAndDebugging::RequireUseStrict]
+[-TestingAndDebugging::RequireUseWarnings]
+
+# Moo / CLI::Osprey / Feature::Compat::Try compatibility
+[-Subroutines::RequireArgUnpacking]
+[-Subroutines::ProhibitSubroutinePrototypes]
+[-ErrorHandling::RequireCheckingReturnValueOfEval]
+[-Modules::RequireExplicitPackage]
+[-InputOutput::RequireBriefOpen]
+[-BuiltinFunctions::ProhibitStringyEval]
+[-RegularExpressions::RequireExtendedFormatting]
+[-RegularExpressions::RequireLineBoundaryMatching]
+[-RegularExpressions::RequireDotMatchAnything]
+[-ValuesAndExpressions::ProhibitMagicNumbers]
+[-ControlStructures::ProhibitPostfixControls]
+[-ControlStructures::ProhibitCascadingIfElse]
+[-Subroutines::ProhibitManyArgs]
+[-Subroutines::ProhibitExcessComplexity]
+[-Modules::ProhibitExcessMainComplexity]
+[-Variables::ProhibitPackageVars]
+[-Variables::ProhibitPunctuationVars]
+[-Variables::RequireLocalizedPunctuationVars]
+[-Documentation::RequirePodSections]
+[-Documentation::RequirePodAtEnd]
+[-InputOutput::ProhibitInteractiveTest]
+[-InputOutput::ProhibitBacktickOperators]
+[-Miscellanea::ProhibitTies]
+[-CodeLayout::ProhibitHardTabs]
+[-ValuesAndExpressions::ProhibitNoisyQuotes]
+[-ValuesAndExpressions::ProhibitEmptyQuotes]
+[-ClassHierarchies::ProhibitExplicitISA]
+[-ErrorHandling::RequireCarping]

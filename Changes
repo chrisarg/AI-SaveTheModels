@@ -1,0 +1,8 @@
+Revision history for AI-SaveTheModels
+
+{{$NEXT}}
+    - Initial v2 release of SaveTheModels as the CPAN-ready AI::SaveTheModels
+      distribution with unified `stm` CLI, pluggable sources (HuggingFace,
+      TheAIDB, DirectURL, Whisper), pluggable engines & builders (LlamaCpp,
+      WhisperCpp, StableDiffusionCpp, Strata, PythonVenv, Generic, Alien),
+      CryptX Ed25519 manifest verification, and Proc::Background transfer pool.

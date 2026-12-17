@@ -1,0 +1,9 @@
+--perl-best-practices
+--maximum-line-length=100
+--indent-columns=4
+--continuation-indentation=2
+--nooutdent-long-quotes
+--noblanks-before-comments
+--nostandard-output
+--backup-and-modify-in-place
+--backup-file-extension=/
