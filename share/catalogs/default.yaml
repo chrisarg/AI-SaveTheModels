@@ -1,0 +1,151 @@
+# ==============================================================================
+# Curated Starter Model Catalog (Un-gated, Open Weights)
+# ==============================================================================
+models:
+  # --- sweetspot (9B-14B dense LLMs) ---
+  - id: gemma4-12b
+    tier: sweetspot
+    kind: hf_gguf
+    source: huggingface
+    engine: llama.cpp
+    repo: unsloth/gemma-4-12b-it-GGUF
+    default_quant: '(?i)UD-Q4_K_XL\.gguf$'
+    mmproj: '(?i)mmproj.*\.gguf$'
+    flags: '-ngl 99 -fa on -ctk q8_0 -ctv q8_0 -c 16384'
+
+  - id: qwen3-14b
+    tier: sweetspot
+    kind: hf_gguf
+    source: huggingface
+    engine: llama.cpp
+    repo: unsloth/Qwen3-14B-GGUF
+    default_quant: '(?i)(?:UD-Q4_K_XL|Q4_K_M)\.gguf$'
+    flags: '-ngl 99 -fa on -ctk q8_0 -ctv q8_0 -c 16384'
+
+  - id: phi4-14b
+    tier: sweetspot
+    kind: hf_gguf
+    source: huggingface
+    engine: llama.cpp
+    repo: unsloth/phi-4-GGUF
+    default_quant: '(?i)Q4_K_M\.gguf$'
+    flags: '-ngl 99 -fa on -ctk q8_0 -ctv q8_0 -c 16384'
+
+  - id: qwen25-coder-14b
+    tier: sweetspot
+    kind: hf_gguf
+    source: huggingface
+    engine: llama.cpp
+    repo: bartowski/Qwen2.5-Coder-14B-Instruct-GGUF
+    default_quant: '(?i)Q4_K_M\.gguf$'
+    flags: '-ngl 99 -fa on -ctk q8_0 -ctv q8_0 -c 16384'
+
+  - id: deepseek-r1-14b
+    tier: sweetspot
+    kind: hf_gguf
+    source: huggingface
+    engine: llama.cpp
+    repo: bartowski/DeepSeek-R1-Distill-Qwen-14B-GGUF
+    default_quant: '(?i)Q4_K_M\.gguf$'
+    flags: '-ngl 99 -fa on -ctk q8_0 -ctv q8_0 -c 16384'
+
+  # --- fast (1B-8B dense LLMs) ---
+  - id: qwen3-8b
+    tier: fast
+    kind: hf_gguf
+    source: huggingface
+    engine: llama.cpp
+    repo: unsloth/Qwen3-8B-GGUF
+    default_quant: '(?i)(?:Q6_K|Q4_K_M)\.gguf$'
+    flags: '-ngl 99 -fa on -ctk q8_0 -ctv q8_0 -c 32768'
+
+  - id: lfm2-2.6b
+    tier: fast
+    kind: hf_gguf
+    source: huggingface
+    engine: llama.cpp
+    repo: LiquidAI/LFM2-2.6B-GGUF
+    default_quant: '(?i)Q4_K_M\.gguf$'
+    flags: '-ngl 99 -fa on -c 32768'
+
+  # --- moe (Sparse Mixture-of-Experts) ---
+  - id: qwen3-30b-moe
+    tier: moe
+    kind: hf_gguf
+    source: huggingface
+    engine: llama.cpp
+    repo: unsloth/Qwen3-30B-A3B-GGUF
+    default_quant: '(?i)(?:UD-Q4_K_XL|Q4_K_M)\.gguf$'
+    flags: '-ngl 99 -ot ".ffn_.*_exps.=CPU" -fa on -ctk q8_0 -ctv q8_0 -c 16384'
+
+  # --- strata (Pre-packed .strata MoE weights) ---
+  - id: qwen4-35b-a3b-strata
+    tier: strata
+    kind: hf_snapshot
+    source: huggingface
+    engine: strata
+    repo: strata-engine/Qwen4-35B-A3B-Strata
+
+  # --- image (FLUX.1 & SDXL) ---
+  - id: flux1-schnell
+    tier: image
+    kind: sd_flux
+    source: huggingface
+    engine: stable-diffusion.cpp
+    repo: unsloth/FLUX.1-schnell-GGUF
+    default_quant: '(?i)Q4_K_M\.gguf$'
+    vae_url: https://huggingface.co/ffxvs/vae-flux/resolve/main/ae.safetensors
+    clip_l_url: https://huggingface.co/comfyanonymous/flux_text_encoders/resolve/main/clip_l.safetensors
+    t5xxl_url: https://huggingface.co/city96/t5-v1_1-xxl-encoder-gguf/resolve/main/t5-v1_1-xxl-encoder-Q4_K_M.gguf
+    flags: '--cfg-scale 1.0 --sampling-method euler --steps 4 -H 1024 -W 1024 --clip-on-cpu --vae-tiling'
+
+  - id: sdxl-base
+    tier: image
+    kind: sd_single
+    source: direct_url
+    engine: stable-diffusion.cpp
+    model_url: https://huggingface.co/stabilityai/stable-diffusion-xl-base-1.0/resolve/main/sd_xl_base_1.0.safetensors
+    filename: sd_xl_base_1.0.safetensors
+    flags: '--cfg-scale 7.0 --sampling-method euler_a --steps 25 -H 1024 -W 1024 --vae-tiling'
+
+  # --- rag (Embeddings & Reranker) ---
+  - id: bge-m3
+    tier: rag
+    kind: hf_gguf
+    source: huggingface
+    engine: llama.cpp
+    repo: ggml-org/bge-m3-Q8_0-GGUF
+    default_quant: '(?i)Q8_0\.gguf$'
+    flags: '-ngl 99 --embeddings --pooling cls'
+
+  - id: bge-reranker-v2-m3
+    tier: rag
+    kind: hf_gguf
+    source: huggingface
+    engine: llama.cpp
+    repo: gpustack/bge-reranker-v2-m3-GGUF
+    default_quant: '(?i)Q8_0\.gguf$'
+    flags: '-ngl 99 --reranking'
+
+  # --- audio (Whisper) ---
+  - id: whisper-v3-turbo
+    tier: audio
+    kind: whisper
+    source: whisper
+    engine: whisper.cpp
+    model: large-v3-turbo
+
+  # --- encoders (Scientific / Biomedical Python Snapshots) ---
+  - id: modernbert-large
+    tier: encoders
+    kind: hf_snapshot
+    source: huggingface
+    engine: python-default
+    repo: answerdotai/ModernBERT-large
+
+  - id: biobert-v1.1
+    tier: encoders
+    kind: hf_snapshot
+    source: huggingface
+    engine: python-default
+    repo: dmis-lab/biobert-v1.1

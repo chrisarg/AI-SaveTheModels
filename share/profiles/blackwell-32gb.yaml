@@ -1,0 +1,81 @@
+# AI::SaveTheModels v2 Hardware Profile: blackwell-32gb
+# Target: NVIDIA RTX 5090 / B200 (Blackwell sm_120, CUDA 12.8+/13.0)
+schema_version: 2
+
+defaults:
+  quant_regex: '(?i)\.gguf$'
+  exclude_regex: ''
+  archive_engines: false
+  verify_sources:
+    - huggingface
+
+sources:
+  theaidb:
+    base_url: https://theaidb.org/api/v1
+    cache_dir: .theaidb-cache
+
+engines:
+  - id: llama.cpp
+    driver: LlamaCpp
+    builder: cmake
+    repo: https://github.com/ggml-org/llama.cpp.git
+    recursive: 0
+    cmake:
+      - -DGGML_CUDA=ON
+      - -DCMAKE_CUDA_ARCHITECTURES=120
+      - -DLLAMA_CURL=ON
+      - -DCMAKE_BUILD_TYPE=Release
+    targets:
+      - llama-server
+      - llama-cli
+
+  - id: whisper.cpp
+    driver: WhisperCpp
+    builder: cmake
+    repo: https://github.com/ggml-org/whisper.cpp.git
+    recursive: 0
+    cmake:
+      - -DGGML_CUDA=ON
+      - -DCMAKE_CUDA_ARCHITECTURES=120
+      - -DCMAKE_BUILD_TYPE=Release
+    targets: []
+
+  - id: stable-diffusion.cpp
+    driver: StableDiffusionCpp
+    builder: cmake
+    repo: https://github.com/leejet/stable-diffusion.cpp.git
+    recursive: 1
+    cmake:
+      - -DSD_CUDA=ON
+      - -DCMAKE_CUDA_ARCHITECTURES=120
+      - -DCMAKE_BUILD_TYPE=Release
+    targets: []
+
+  - id: strata
+    driver: Strata
+    builder: cmake
+    repo: https://github.com/Niko1221/Strata.git
+    recursive: 0
+    cmake:
+      - -DCMAKE_BUILD_TYPE=Release
+    targets: []
+
+  - id: python-default
+    driver: PythonVenv
+    builder: python_venv
+    venv_name: venv
+    index_url: https://download.pytorch.org/whl/cu128
+    torch_pkgs:
+      - torch
+      - torchvision
+      - torchaudio
+    extra_pkgs:
+      - huggingface_hub[cli]
+      - transformers
+      - diffusers
+      - accelerate
+      - safetensors
+      - sentencepiece
+      - protobuf
+      - kokoro>=0.9.2
+      - soundfile

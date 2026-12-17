@@ -1,0 +1,445 @@
+package AI::SaveTheModels::Platform;
+# ABSTRACT: Cross-platform OS/GPU detection, locking, terminal info, and tool resolution
+
+use v5.36;
+
+# VERSION
+
+use Exporter qw(import);
+use Config qw(%Config);
+use Errno qw(EWOULDBLOCK EAGAIN);
+use Fcntl qw(:flock O_CREAT O_RDWR);
+use File::Basename qw(dirname);
+use File::Path qw(make_path);
+use File::Spec;
+use IPC::Run3 qw(run3);
+
+use AI::SaveTheModels::Security qw(assert_not_symlink assert_safe_cmd_args);
+
+our @EXPORT_OK = qw(
+  is_win
+  is_macos
+  is_bsd
+  is_linux
+  exe_suffix
+  can_fork
+  home_dir
+  default_base_dir
+  default_models_dir
+  is_exe
+  find_tool
+  resolve_tool_with_source
+  detect_jobs
+  detect_os_info
+  detect_gpu_sdks
+  install_hints
+  ansi_ok
+  term_cols
+  acquire_lock
+  release_lock
+);
+
+my %DEFAULT_ALIEN_PROVIDERS = (
+    curl  => ['Alien::curl'],
+    cmake => [ 'Alien::cmake3', 'Alien::cmake' ],
+    gmake => ['Alien::gmake'],
+    make  => ['Alien::gmake'],
+);
+
+sub is_win ()   { return $^O eq 'MSWin32' ? 1 : 0; }
+sub is_macos () { return $^O eq 'darwin'  ? 1 : 0; }
+sub is_linux () { return $^O eq 'linux'   ? 1 : 0; }
+sub is_bsd ()   { return $^O =~ /\A(?:freebsd|openbsd|netbsd|dragonfly)\z/i ? 1 : 0; }
+
+sub exe_suffix () { return $Config{_exe} // ''; }
+sub can_fork ()   { return ( !is_win() && $Config{d_fork} ) ? 1 : 0; }
+
+sub home_dir () {
+    return
+         $ENV{HOME}
+      || $ENV{USERPROFILE}
+      || (
+        $ENV{HOMEDRIVE} && $ENV{HOMEPATH}
+        ? "$ENV{HOMEDRIVE}$ENV{HOMEPATH}"
+        : '.'
+      );
+}
+
+sub default_base_dir () {
+    return File::Spec->catdir( home_dir(), 'local-ai' );
+}
+
+sub default_models_dir ( $base_dir = default_base_dir() ) {
+    return File::Spec->catdir( $base_dir, 'models' );
+}
+
+sub is_exe ($p) {
+    return defined($p) && !ref($p) && -f $p && ( is_win() || -x _ ) ? 1 : 0;
+}
+
+sub _probe_candidate_in_dir ( $dir, $name ) {
+    my @exts = is_win() ? ( '', '.EXE', '.COM' ) : ('');
+    my $base = File::Spec->catfile( $dir, $name );
+    for my $ext (@exts) {
+        my $p = "$base$ext";
+        next if is_win() && $p =~ /\.(?:bat|cmd)\z/i;
+        return $p if is_exe($p);
+    }
+    return;
+}
+
+sub _probe_alien_module ( $mod, $name ) {
+    return unless defined $mod && $mod =~ /\A[A-Za-z_][A-Za-z0-9_:]*(?:::[A-Za-z0-9_]+)*\z/;
+    local $@;
+    my $loaded = eval "require $mod; 1";
+    return unless $loaded;
+    return unless $mod->can('bin_dir');
+
+    my @dirs = eval { $mod->bin_dir };
+    return if $@ || !@dirs;
+
+    for my $d ( grep { defined && length && -d $_ } @dirs ) {
+        if ( my $p = _probe_candidate_in_dir( $d, $name ) ) {
+            return $p;
+        }
+        if ( $mod->can('exe') ) {
+            my $alien_exe = eval { $mod->exe };
+            if ( !$@ && defined $alien_exe && length $alien_exe ) {
+                my $p = _probe_candidate_in_dir( $d, $alien_exe );
+                return $p if defined $p;
+            }
+        }
+    }
+    return;
+}
+
+sub resolve_tool_with_source ( $name, %opts ) {
+    return { path => undef, source => undef, alien_module => undef }
+      unless defined $name && !ref($name) && length $name;
+
+    my @exts = is_win() ? ( '', '.EXE', '.COM' ) : ('');
+
+    # 1. Explicit path from YAML/CLI or path-qualified name
+    my $explicit = $opts{explicit};
+    if ( defined $explicit && length $explicit ) {
+        for my $ext (@exts) {
+            my $p = "$explicit$ext";
+            next if is_win() && $p =~ /\.(?:bat|cmd)\z/i;
+            return { path => $p, source => 'explicit', alien_module => undef }
+              if is_exe($p);
+        }
+        return { path => undef, source => undef, alien_module => undef };
+    }
+
+    if ( File::Spec->file_name_is_absolute($name) || $name =~ m{[\\/]} ) {
+        for my $ext (@exts) {
+            my $p = "$name$ext";
+            next if is_win() && $p =~ /\.(?:bat|cmd)\z/i;
+            return { path => $p, source => 'explicit', alien_module => undef }
+              if is_exe($p);
+        }
+        return { path => undef, source => undef, alien_module => undef };
+    }
+
+    # 2. System PATH (rejecting .bat/.cmd shims on Windows)
+    my @path_dirs =
+      exists $opts{path_dirs}
+      ? @{ $opts{path_dirs} }
+      : ( grep { defined && length } File::Spec->path() );
+
+    for my $dir (@path_dirs) {
+        if ( my $p = _probe_candidate_in_dir( $dir, $name ) ) {
+            return { path => $p, source => 'path', alien_module => undef };
+        }
+    }
+
+    # 3. Installed Alien::* fallback providers
+    my @aliens =
+      exists $opts{alien_modules}
+      ? @{ $opts{alien_modules} }
+      : @{ $DEFAULT_ALIEN_PROVIDERS{ lc($name) } // [] };
+
+    for my $mod (@aliens) {
+        if ( my $p = _probe_alien_module( $mod, $name ) ) {
+            return { path => $p, source => 'alien', alien_module => $mod };
+        }
+    }
+
+    return { path => undef, source => undef, alien_module => undef };
+}
+
+sub find_tool ( $name, %opts ) {
+    my $res = resolve_tool_with_source( $name, %opts );
+    return $res->{path};
+}
+
+sub _capture_quiet (@cmd) {
+    return unless @cmd;
+    my $exe = find_tool( $cmd[0] ) or return;
+    my @argv = ( $exe, @cmd[ 1 .. $#cmd ] );
+    assert_safe_cmd_args(@argv);
+    my ( $out, $err ) = ( '', '' );
+    local $@;
+    my $ok = eval { run3( \@argv, \undef, \$out, \$err ); 1 };
+    return ( $ok && $? == 0 ) ? $out : undef;
+}
+
+sub detect_jobs () {
+    return $1 + 0
+      if ( $ENV{NUMBER_OF_PROCESSORS} // '' ) =~ /\A(\d+)\z/ && $1 > 0;
+    if ( !is_win() ) {
+        for my $cmd (
+            ['nproc'],
+            [ 'getconf', '_NPROCESSORS_ONLN' ],
+            [ 'sysctl',  '-n', 'hw.ncpu' ],
+          )
+        {
+            my $out = _capture_quiet(@$cmd);
+            return $1 + 0 if defined $out && $out =~ /(\d+)/ && $1 > 0;
+        }
+    }
+    return 4;
+}
+
+sub detect_os_info () {
+    my %info = (
+        os     => $^O,
+        family => (
+            is_win()     ? 'windows'
+            : is_macos() ? 'macos'
+            : is_bsd()   ? 'bsd'
+            : is_linux() ? 'linux'
+            :              'other'
+        ),
+        distro => '',
+        pretty => $^O,
+    );
+
+    if ( is_linux() && -r '/etc/os-release' ) {
+        if ( open my $fh, '<', '/etc/os-release' ) {
+            while ( my $line = <$fh> ) {
+                if ( $line =~ /\AID=["']?([^"'\r\n]+)["']?/ ) {
+                    $info{distro} = lc($1);
+                }
+                elsif ( $line =~ /\APRETTY_NAME=["']?([^"'\r\n]+)["']?/ ) {
+                    $info{pretty} = $1;
+                }
+            }
+            close $fh;
+        }
+    }
+    elsif ( is_macos() ) {
+        $info{distro} = 'macos';
+        $info{pretty} = 'macOS';
+    }
+    elsif ( is_bsd() ) {
+        $info{distro} = lc($^O);
+        $info{pretty} = $^O;
+    }
+    elsif ( is_win() ) {
+        $info{distro} = 'windows';
+        $info{pretty} = 'Windows';
+    }
+    return \%info;
+}
+
+sub detect_gpu_sdks () {
+    my %sdks = (
+        cuda   => { available => 0, tools => {} },
+        vulkan => { available => 0, tools => {} },
+        rocm   => { available => 0, tools => {} },
+        metal  => { available => 0, tools => {} },
+    );
+
+    for my $t (qw(nvcc nvidia-smi)) {
+        if ( my $p = find_tool($t) ) {
+            $sdks{cuda}{tools}{$t} = $p;
+            $sdks{cuda}{available} = 1;
+        }
+    }
+    for my $t (qw(vulkaninfo glslc)) {
+        if ( my $p = find_tool($t) ) {
+            $sdks{vulkan}{tools}{$t} = $p;
+            $sdks{vulkan}{available} = 1;
+        }
+    }
+    for my $t (qw(rocminfo hipcc)) {
+        if ( my $p = find_tool($t) ) {
+            $sdks{rocm}{tools}{$t} = $p;
+            $sdks{rocm}{available} = 1;
+        }
+    }
+    if ( is_macos() ) {
+        if ( my $p = find_tool('xcrun') ) {
+            $sdks{metal}{tools}{xcrun} = $p;
+            $sdks{metal}{available} = 1;
+        }
+    }
+    return \%sdks;
+}
+
+sub install_hints ( $os_info = detect_os_info() ) {
+    my $distro = lc( $os_info->{distro} // '' );
+    my $family = lc( $os_info->{family} // '' );
+
+    if ( $distro =~ /\A(?:debian|ubuntu|pop|linuxmint|kali|raspbian)\z/ ) {
+        return {
+            weights => 'sudo apt-get update && sudo apt-get install -y perl curl',
+            full    => 'sudo apt-get update && sudo apt-get install -y perl git cmake build-essential curl libcurl4-openssl-dev libvulkan-dev glslc mesa-vulkan-drivers vulkan-tools spirv-headers python3-venv espeak-ng',
+        };
+    }
+    if ( $distro =~ /\A(?:fedora|rhel|centos|rocky|almalinux)\z/ ) {
+        return {
+            weights => 'sudo dnf install -y perl curl',
+            full    => 'sudo dnf install -y perl git cmake gcc gcc-c++ make curl libcurl-devel vulkan-headers vulkan-loader-devel glslc mesa-vulkan-drivers vulkan-tools spirv-headers python3 espeak-ng',
+        };
+    }
+    if ( $distro =~ /\A(?:arch|manjaro|endeavouros|cachyos)\z/ ) {
+        return {
+            weights => 'sudo pacman -S --needed perl curl',
+            full    => 'sudo pacman -S --needed perl git cmake base-devel curl vulkan-headers vulkan-icd-loader shaderc vulkan-tools spirv-headers python espeak-ng',
+        };
+    }
+    if ( $distro =~ /\A(?:opensuse|sles|suse)/ ) {
+        return {
+            weights => 'sudo zypper install -y perl curl',
+            full    => 'sudo zypper install -y perl git cmake gcc-c++ make curl libcurl-devel vulkan-headers vulkan-devel shaderc vulkan-tools spirv-headers python3 espeak-ng',
+        };
+    }
+    if ( $distro eq 'alpine' ) {
+        return {
+            weights => 'sudo apk add perl curl',
+            full    => 'sudo apk add perl git cmake build-base curl curl-dev vulkan-headers vulkan-loader-dev shaderc python3 espeak-ng',
+        };
+    }
+    if ( $distro eq 'freebsd' ) {
+        return {
+            weights => 'sudo pkg install -y perl5 curl',
+            full    => 'sudo pkg install -y perl5 git cmake gmake curl vulkan-headers vulkan-loader shaderc vulkan-tools spirv-headers python3 espeak-ng',
+        };
+    }
+    if ( $distro eq 'openbsd' ) {
+        return {
+            weights => 'doas pkg_add curl',
+            full    => 'doas pkg_add git cmake gmake curl vulkan-headers vulkan-loader shaderc vulkan-tools spirv-headers python3 espeak-ng',
+        };
+    }
+    if ( $distro eq 'netbsd' ) {
+        return {
+            weights => 'sudo pkgin install perl curl',
+            full    => 'sudo pkgin install perl git cmake gmake curl vulkan-headers vulkan-loader shaderc vulkan-tools spirv-headers python311 espeak-ng',
+        };
+    }
+    if ( $family eq 'macos' ) {
+        return {
+            weights => 'curl and perl are preinstalled on macOS (install CPAN deps with cpanm)',
+            full    => 'xcode-select --install && brew install git cmake python espeak-ng',
+        };
+    }
+    if ( $family eq 'windows' ) {
+        return {
+            weights => 'Install Strawberry Perl (curl.exe is built into Windows 10/11)',
+            full    => 'winget install Git.Git Kitware.CMake Python.Python.3.12 Microsoft.VisualStudio.2022.BuildTools',
+        };
+    }
+    return {
+        weights => 'Install perl >= 5.36 and curl (or use the built-in pure-Perl HTTP::Tiny downloader)',
+        full    => 'Install git, cmake, a C/C++ compiler toolchain, python3, and GPU SDKs for your platform',
+    };
+}
+
+sub ansi_ok () {
+    return 0 unless -t *STDOUT;
+    return 1 unless is_win();
+    return 1
+      if $ENV{WT_SESSION}
+      || $ENV{TERM_PROGRAM}
+      || $ENV{ANSICON}
+      || $ENV{TERM};
+    local $@;
+    return eval { require Win32::Console::ANSI; 1 } ? 1 : 0;
+}
+
+sub term_cols () {
+    local $@;
+    my $rk_cols = eval {
+        require Term::ReadKey;
+        my ($w) = Term::ReadKey::GetTerminalSize(*STDOUT);
+        $w;
+    };
+    return $rk_cols if defined $rk_cols && $rk_cols =~ /\A\d+\z/ && $rk_cols >= 20;
+
+    return $1 + 0
+      if ( $ENV{COLUMNS} // '' ) =~ /\A(\d+)\z/ && $1 >= 20;
+
+    if ( !is_win() && -t *STDOUT ) {
+        my $out = _capture_quiet( 'tput', 'cols' );
+        return $1 + 0 if defined $out && $out =~ /(\d+)/ && $1 >= 20;
+    }
+    return 80;
+}
+
+sub acquire_lock ($lock_path) {
+    assert_not_symlink($lock_path);
+    my $dir = dirname($lock_path);
+    make_path($dir) if length($dir) && $dir ne '.' && !-d $dir;
+
+    my $flags = O_CREAT | O_RDWR;
+    my $nofollow = eval { Fcntl::O_NOFOLLOW() };
+    $flags |= $nofollow if defined $nofollow && !$@;
+
+    sysopen( my $fh, $lock_path, $flags, 0600 )
+      or die "ERROR: Cannot open lockfile '$lock_path': $!\n";
+    chmod 0600, $lock_path unless is_win();
+
+    if ( !flock( $fh, LOCK_EX | LOCK_NB ) ) {
+        my $err = $!;
+        if ( $err == EWOULDBLOCK || $err == EAGAIN ) {
+            seek( $fh, 0, 0 );
+            my $holder = <$fh> // 'unknown';
+            chomp $holder;
+            close $fh;
+            die "ERROR: Another stm instance (PID $holder) is already writing to '"
+              . dirname($lock_path) . "'.\n";
+        }
+        close $fh;
+        die "ERROR: Cannot lock '$lock_path': $err\n";
+    }
+
+    seek( $fh, 0, 0 );
+    truncate( $fh, 0 );
+    print {$fh} "$$\n";
+    $fh->flush if $fh->can('flush');
+
+    return { fh => $fh, path => $lock_path };
+}
+
+sub release_lock ($lock) {
+    return unless ref($lock) eq 'HASH' && $lock->{fh};
+    flock( $lock->{fh}, LOCK_UN );
+    close( delete $lock->{fh} );
+    return 1;
+}
+
+=head1 NAME
+
+AI::SaveTheModels::Platform - Cross-platform OS/GPU detection, locking, and tool resolution
+
+=head1 DESCRIPTION
+
+Centralizes OS detection, CPU job count probing, GPU SDK checks, OS-specific
+prerequisite install hints, advisory lockfiles, and external binary resolution
+following the strict precedence:
+C<explicit path -E<gt> PATH -E<gt> installed Alien::* module -E<gt> undef>.
+
+=head1 AUTHOR
+
+Christos Argyropoulos <chrisarg@cpan.org>
+
+=head1 LICENSE AND COPYRIGHT
+
+Copyright 2026 Christos Argyropoulos. Licensed under the Apache License, Version 2.0.
+
+=cut
+
+1;

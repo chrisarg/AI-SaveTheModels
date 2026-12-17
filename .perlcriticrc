@@ -7,6 +7,7 @@ theme    = core
 [-TestingAndDebugging::RequireUseWarnings]
 
 # Moo / CLI::Osprey / Feature::Compat::Try compatibility
+[-Subroutines::RequireFinalReturn]
 [-Subroutines::RequireArgUnpacking]
 [-Subroutines::ProhibitSubroutinePrototypes]
 [-ErrorHandling::RequireCheckingReturnValueOfEval]
