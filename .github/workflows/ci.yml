@@ -1,0 +1,59 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+        perl: ['5.38', '5.40']
+        exclude:
+          - os: windows-latest
+            perl: '5.38'
+
+    runs-on: ${{ matrix.os }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Perl (POSIX)
+        if: runner.os != 'Windows'
+        uses: shogo82148/actions-setup-perl@v1
+        with:
+          perl-version: ${{ matrix.perl }}
+
+      - name: Setup Strawberry Perl (Windows)
+        if: runner.os == 'Windows'
+        uses: shogo82148/actions-setup-perl@v1
+        with:
+          perl-version: ${{ matrix.perl }}
+          distribution: strawberry
+
+      - name: Install runtime and test dependencies
+        shell: bash
+        run: |
+          cpanm --notest Moo Type::Tiny Feature::Compat::Try Path::Tiny YAML::PP \
+            JSON::MaybeXS HTTP::Tiny IO::Socket::SSL Proc::Background IPC::Run3 \
+            Term::ProgressBar CLI::Osprey CryptX File::ShareDir Log::Any Test2::V0
+
+      - name: Run unit & integration test suite
+        shell: bash
+        run: prove -lr t/
+
+      - name: Run Dist::Zilla release tests (Ubuntu)
+        if: runner.os == 'Linux' && matrix.perl == '5.40'
+        shell: bash
+        run: |
+          cpanm --notest Dist::Zilla Dist::Zilla::Plugin::OurPkgVersion \
+            Dist::Zilla::Plugin::Git::NextVersion Dist::Zilla::Plugin::OSPrereqs \
+            Dist::Zilla::Plugin::Test::Compile Dist::Zilla::Plugin::Test::Perl::Critic \
+            Dist::Zilla::Plugin::CPANFile Dist::Zilla::Plugin::PodSyntaxTests \
+            Test::Perl::Critic Test::Pod
+          dzil test --release
