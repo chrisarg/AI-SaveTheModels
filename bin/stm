@@ -3,11 +3,13 @@
 # ABSTRACT: SaveTheModels unified CLI for open-weight AI archival, verification, and local execution
 
 use v5.36;
-# VERSION
-use AI::SaveTheModels;
 
-print "stm (AI::SaveTheModels " . ( $AI::SaveTheModels::VERSION // 'dev' ) . ")\n";
-exit 0;
+# VERSION
+
+use AI::SaveTheModels::CLI;
+
+my $rc = AI::SaveTheModels::CLI->new_with_options->run;
+exit( defined($rc) && $rc =~ /\A\d+\z/ ? int($rc) : 0 );
 
 __END__
 
@@ -17,11 +19,21 @@ stm - SaveTheModels unified CLI for open-weight AI archival, verification, and l
 
 =head1 SYNOPSIS
 
-    stm <subcommand> [options]
+    stm doctor
+    stm init --profile volta-12gb --out ai_config.yaml
+    stm list --config ai_config.yaml
+    stm size --tiers sweetspot,rag
+    stm scan --source theaidb --search Qwen --limit 5 --dry-run
+    stm pull --models bge-m3 --skip-build --skip-python --parallel 4
+    stm manifest export --out manifest.json
+    stm verify --offline --manifest manifest.json
+    stm run qwen3-14b --quant Q8_0
+    stm export-launcher
 
 =head1 DESCRIPTION
 
-Unified command-line interface for L<AI::SaveTheModels>.
+Unified git-style command-line interface for L<AI::SaveTheModels>. Run
+C<stm --help> or C<stm E<lt>subcommandE<gt> --help> for detailed usage.
 
 =head1 AUTHOR
 
