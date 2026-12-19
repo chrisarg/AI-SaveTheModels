@@ -91,14 +91,17 @@ sub _decode_sig ($sig_input) {
 
 sub export_dir ( $class, $models_dir, $out_path, %opts ) {
     die "ERROR: Models directory '$models_dir' does not exist.\n"
-      unless defined $models_dir && -d $models_dir && !-l $models_dir;
+      unless defined $models_dir && -d $models_dir;
+
+    my $abs_base = eval { path($models_dir)->realpath };
+    die "ERROR: Cannot resolve realpath of models directory '$models_dir'.\n"
+      unless defined $abs_base && $abs_base->is_dir;
 
     my $metadata_by_rel = $opts{metadata} // {};
     my $ledger          = $opts{ledger};
     my $use_ledger      = $opts{use_ledger} ? 1 : 0;
 
     my @records;
-    my $abs_base = path($models_dir)->realpath;
 
     find(
         {
@@ -126,7 +129,7 @@ sub export_dir ( $class, $models_dir, $out_path, %opts ) {
                 my $size = file_size_nosymlink($full);
                 my $sha;
                 if ( $use_ledger && $ledger ) {
-                    my $rec = $ledger->entries->{$full};
+                    my $rec = $ledger->get_entry($full);
                     if (   ref($rec) eq 'HASH'
                         && defined $rec->{sha256}
                         && $ledger->is_cached_verified( $full, $rec->{sha256} ) )

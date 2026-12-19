@@ -21,6 +21,7 @@ use AI::SaveTheModels::Platform qw(is_win);
 use AI::SaveTheModels::Security qw(
   assert_https_url
   assert_not_symlink
+  atomic_replace
   atomic_write_raw
   rel_to_local
 );
@@ -77,23 +78,34 @@ sub install ( $self, $spec, $base_dir, %opts ) {
     make_path($eng_dir)     unless -d $eng_dir;
 
     ( my $clean_url = $url ) =~ s/\?.*\z//;
-    my $fname = basename($clean_url) || "$id-release.bin";
+    my $fname  = basename($clean_url) || "$id-release.bin";
     my $staged = File::Spec->catfile( $archive_dir, "$id-$fname" );
     my $part   = "$staged.part";
 
-    my $dl_res = $self->downloader->download_file( $url, $part, resume => 1 );
-    die "ERROR: Failed to download release binary for '$id': $dl_res->{error}\n"
-      unless $dl_res->{ok};
-
-    my $actual_sha = AI::SaveTheModels::Integrity::Ledger->sha256_file($part);
-    if ( length( $spec->sha256 ) == 64 && lc( $spec->sha256 ) ne $actual_sha ) {
-        unlink $part;
-        die "ERROR: SHA256 mismatch for '$id' release binary "
-          . "(got=$actual_sha expected=" . lc( $spec->sha256 ) . ")\n";
+    assert_not_symlink($staged);
+    my $reuse_cached = 0;
+    if ( -f $staged && length( $spec->sha256 ) == 64 ) {
+        my $cached_sha = AI::SaveTheModels::Integrity::Ledger->sha256_file($staged);
+        $reuse_cached = 1 if $cached_sha eq lc( $spec->sha256 );
     }
 
-    assert_not_symlink($staged);
-    rename( $part, $staged ) or die "ERROR: Cannot finalize '$staged': $!\n";
+    if ( !$reuse_cached ) {
+        my $dl_res = $self->downloader->download_file( $url, $part, resume => 1 );
+        die "ERROR: Failed to download release binary for '$id': $dl_res->{error}\n"
+          unless $dl_res->{ok};
+
+        my $actual_sha = AI::SaveTheModels::Integrity::Ledger->sha256_file($part);
+        if ( length( $spec->sha256 ) == 64 && lc( $spec->sha256 ) ne $actual_sha ) {
+            unlink $part;
+            die "ERROR: SHA256 mismatch for '$id' release binary "
+              . "(got=$actual_sha expected=" . lc( $spec->sha256 ) . ")\n";
+        }
+
+        if ( !atomic_replace( $part, $staged ) ) {
+            unlink $part;
+            die "ERROR: Cannot finalize '$staged': $!\n";
+        }
+    }
 
     my $bin_dir = File::Spec->catdir( $eng_dir, 'bin' );
     make_path($bin_dir) unless -d $bin_dir;
@@ -105,7 +117,7 @@ sub install ( $self, $spec, $base_dir, %opts ) {
         my $bin_name = $spec->binary || $id;
         my $dest_bin = File::Spec->catfile( $bin_dir, $bin_name );
         copy( $staged, $dest_bin ) or die "ERROR: Copy failed: $!\n";
-        chmod 0755, $dest_bin unless is_win();
+        chmod oct('0755'), $dest_bin unless is_win();
     }
 
     my $archived = record_engine_archive(

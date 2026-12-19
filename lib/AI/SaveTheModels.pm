@@ -27,7 +27,9 @@ use AI::SaveTheModels::Platform qw(
   detect_os_info
   install_hints
   resolve_tool_with_source
+  with_locks
 );
+use AI::SaveTheModels::Remover;
 use AI::SaveTheModels::Security qw(
   atomic_write_raw
   file_size_nosymlink
@@ -70,6 +72,7 @@ has schema => (
     is      => 'lazy',
     isa     => InstanceOf ['AI::SaveTheModels::Config::Schema'],
     builder => '_build_schema',
+    clearer => 'clear_schema',
 );
 
 has http => (
@@ -82,6 +85,7 @@ has sources => (
     is      => 'lazy',
     isa     => InstanceOf ['AI::SaveTheModels::Source::Registry'],
     builder => '_build_sources',
+    clearer => 'clear_sources',
 );
 
 has engines => (
@@ -135,6 +139,20 @@ sub _build_installed_catalog ($self) {
     return AI::SaveTheModels::Catalog::Installed->new( catalog_path => $p );
 }
 
+sub base_lock_path ($self) {
+    return File::Spec->catfile( $self->base_dir, '.stm.base.lock' );
+}
+
+sub models_lock_path ($self) {
+    return File::Spec->catfile( $self->models_dir, '.stm.lock' );
+}
+
+sub _invalidate_config_caches ($self) {
+    $self->clear_schema;
+    $self->clear_sources;
+    return;
+}
+
 sub init_config ( $self, %opts ) {
     my $profile = $opts{profile} // 'cpu-only';
     my $catalog = $opts{catalog} // 'default';
@@ -145,6 +163,9 @@ sub init_config ( $self, %opts ) {
     );
     if ( !$opts{dry_run} ) {
         atomic_write_raw( $out, $yaml );
+        if ( File::Spec->canonpath($out) eq File::Spec->canonpath( $self->config_file ) ) {
+            $self->_invalidate_config_caches;
+        }
     }
     return {
         profile => $profile,
@@ -282,38 +303,49 @@ sub build_engines ( $self, %opts ) {
     my $fail_fast   = $opts{fail_fast}   ? 1 : 0;
     my %want_ids    = map { $_ => 1 } grep { defined && length } @{ $opts{engine_ids} // [] };
 
-    my ( @built, %failed_env );
+    my @targets;
     for my $e ( @{ $self->schema->engines } ) {
         next if %want_ids && !$want_ids{ $e->id };
         my $is_py = ( $e->builder eq 'python_venv' );
         next if $is_py  && $skip_python;
         next if !$is_py && $skip_build;
-
-        try {
-            my $res = $self->engines->install_engine(
-                $e,
-                $self->base_dir,
-                resume          => ( $opts{resume} ? 1 : 0 ),
-                jobs            => $opts{jobs},
-                retries         => $opts{retries},
-                archive_engines => ( $opts{archive_engines} ? 1 : 0 ),
-                capture         => ( $opts{capture} // 0 ),
-            );
-            push @built, $res;
-        }
-        catch ($err) {
-            chomp $err;
-            $failed_env{ $e->id } = sanitize_print($err);
-            die "ERROR: Engine build failed (--fail-fast) for '" . $e->id . "': $err\n"
-              if $fail_fast;
-        }
+        push @targets, $e;
     }
 
-    return {
-        ok         => ( !%failed_env ) ? 1 : 0,
-        built      => \@built,
-        failed_env => \%failed_env,
-    };
+    return { ok => 1, built => [], failed_env => {} } unless @targets;
+
+    return with_locks(
+        [ $self->base_lock_path ],
+        sub {
+            my ( @built, %failed_env );
+            for my $e (@targets) {
+                try {
+                    my $res = $self->engines->install_engine(
+                        $e,
+                        $self->base_dir,
+                        resume          => ( $opts{resume}          ? 1 : 0 ),
+                        jobs            => $opts{jobs},
+                        retries         => $opts{retries},
+                        archive_engines => ( $opts{archive_engines} ? 1 : 0 ),
+                        capture         => ( $opts{capture} // 0 ),
+                    );
+                    push @built, $res;
+                }
+                catch ($err) {
+                    chomp $err;
+                    $failed_env{ $e->id } = sanitize_print($err);
+                    die "ERROR: Engine build failed (--fail-fast) for '" . $e->id . "': $err\n"
+                      if $fail_fast;
+                }
+            }
+
+            return {
+                ok         => ( !%failed_env ) ? 1 : 0,
+                built      => \@built,
+                failed_env => \%failed_env,
+            };
+        }
+    );
 }
 
 sub _catalog_type_for_model ($m) {
@@ -385,40 +417,45 @@ sub pull ( $self, %opts ) {
             }
         }
 
-        if (@queue) {
-            my $pool = AI::SaveTheModels::Transfer::Pool->new(
-                models_dir => $self->models_dir,
-                parallel   => $opts{parallel} // 1,
-                verify     => ( exists $opts{verify} ? $opts{verify} : 1 ),
-                retries    => $opts{retries}      // 5,
-                retry_passes => $opts{retry_passes} // 2,
-                retry_wait => $opts{retry_wait}   // 30,
-                backoff_base => $opts{backoff_base} // 5,
-                timeout    => $opts{timeout}      // $self->timeout,
-                fail_fast  => $fail_fast,
-                quiet      => ( $opts{quiet} // $self->quiet ),
-                ( defined $opts{progress} ? ( progress_enabled => $opts{progress} ) : () ),
-                ( defined $self->downloader ? ( downloader => $self->downloader ) : () ),
-            );
-            $transfer_res = $pool->run( \@queue );
+        with_locks(
+            [ $self->base_lock_path, $self->models_lock_path ],
+            sub {
+                if (@queue) {
+                    my $pool = AI::SaveTheModels::Transfer::Pool->new(
+                        models_dir   => $self->models_dir,
+                        parallel     => $opts{parallel} // 1,
+                        verify       => ( exists $opts{verify} ? $opts{verify} : 1 ),
+                        retries      => $opts{retries}      // 5,
+                        retry_passes => $opts{retry_passes} // 2,
+                        retry_wait   => $opts{retry_wait}   // 30,
+                        backoff_base => $opts{backoff_base} // 5,
+                        timeout      => $opts{timeout}      // $self->timeout,
+                        fail_fast    => $fail_fast,
+                        quiet        => ( $opts{quiet} // $self->quiet ),
+                        ( defined $opts{progress}   ? ( progress_enabled => $opts{progress} ) : () ),
+                        ( defined $self->downloader ? ( downloader       => $self->downloader ) : () ),
+                    );
+                    $transfer_res = $pool->run( \@queue );
 
-            my %fail_by_model;
-            for my $f ( @{ $transfer_res->{failed} } ) {
-                my $mid = $f->{item}->model_id;
-                push @{ $fail_by_model{$mid} }, basename( $f->{item}->dest );
-            }
-            for my $mid ( keys %fail_by_model ) {
-                $failed_models{$mid} = 'failed file(s): ' . join( ', ', @{ $fail_by_model{$mid} } );
-                if ( my $inst = $new_installed{$mid} ) {
-                    delete $new_installed{$mid}
-                      if $inst->{type} eq 'python'
-                      || $inst->{type} eq 'strata'
-                      || grep { $inst->{$_} && !-f $inst->{$_} } qw(default vae clip_l t5xxl);
+                    my %fail_by_model;
+                    for my $f ( @{ $transfer_res->{failed} } ) {
+                        my $mid = $f->{item}->model_id;
+                        push @{ $fail_by_model{$mid} }, basename( $f->{item}->dest );
+                    }
+                    for my $mid ( keys %fail_by_model ) {
+                        $failed_models{$mid} = 'failed file(s): ' . join( ', ', @{ $fail_by_model{$mid} } );
+                        if ( my $inst = $new_installed{$mid} ) {
+                            delete $new_installed{$mid}
+                              if $inst->{type} eq 'python'
+                              || $inst->{type} eq 'strata'
+                              || grep { $inst->{$_} && !-f $inst->{$_} } qw(default vae clip_l t5xxl);
+                        }
+                    }
                 }
-            }
-        }
 
-        $self->installed_catalog->merge_and_save( \%new_installed );
+                $self->installed_catalog->merge_and_save( \%new_installed );
+            }
+        );
     }
 
     my $exit_code =
@@ -512,6 +549,7 @@ sub scan ( $self, %opts ) {
                 $res->{candidates},
             );
             $res->{appended_to} = $self->config_file;
+            $self->_invalidate_config_caches;
         }
     }
 
@@ -623,27 +661,56 @@ sub export_manifest ( $self, $out_path, %opts ) {
 sub export_launcher ( $self, $dest_path = undef, %opts ) {
     $dest_path //= File::Spec->catfile( $self->base_dir, 'run_model.pl' );
 
-    my %bins;
-    for my $pair (
-        [ llama_bin   => 'llama.cpp',            'LlamaCpp',           'llama-server' ],
-        [ sd_bin      => 'stable-diffusion.cpp', 'StableDiffusionCpp', 'sd-cli' ],
-        [ whisper_bin => 'whisper.cpp',          'WhisperCpp',         'whisper-cli' ],
-        [ strata_bin  => 'strata',               'Strata',             'strata-server' ],
-        [ venv_py     => 'python-default',       'PythonVenv',         'python' ],
-      )
-    {
-        my ( $key, $eid, $driver, $bin_name ) = @$pair;
-        my $spec = eval { $self->schema->engine_by_id($eid) }
-          // AI::SaveTheModels::Config::EngineSpec->new( id => $eid, driver => $driver, builder => 'none' );
-        my $resolved = $self->engines->get_engine($driver)->resolve_binary( $spec, $self->base_dir, $bin_name );
-        $bins{$key} = $resolved if defined $resolved;
-    }
+    return with_locks(
+        [ $self->base_lock_path ],
+        sub {
+            my %bins;
+            for my $pair (
+                [ llama_bin   => 'llama.cpp',            'LlamaCpp',           'llama-server' ],
+                [ sd_bin      => 'stable-diffusion.cpp', 'StableDiffusionCpp', 'sd-cli' ],
+                [ whisper_bin => 'whisper.cpp',          'WhisperCpp',         'whisper-cli' ],
+                [ strata_bin  => 'strata',               'Strata',             'strata-server' ],
+                [ venv_py     => 'python-default',       'PythonVenv',         'python' ],
+              )
+            {
+                my ( $key, $eid, $driver, $bin_name ) = @$pair;
+                my $spec = eval { $self->schema->engine_by_id($eid) }
+                  // AI::SaveTheModels::Config::EngineSpec->new( id => $eid, driver => $driver, builder => 'none' );
+                my $resolved = $self->engines->get_engine($driver)->resolve_binary( $spec, $self->base_dir, $bin_name );
+                $bins{$key} = $resolved if defined $resolved;
+            }
 
-    return $self->installed_catalog->export_standalone_launcher(
-        $dest_path,
-        %bins,
-        %opts,
+            return $self->installed_catalog->export_standalone_launcher(
+                $dest_path,
+                %bins,
+                %opts,
+            );
+        }
     );
+}
+
+sub _build_remover ($self) {
+    my $sc = -f $self->config_file ? eval { $self->schema } : undef;
+    return AI::SaveTheModels::Remover->new(
+        base_dir    => $self->base_dir,
+        models_dir  => $self->models_dir,
+        config_file => $self->config_file,
+        schema      => $sc,
+    );
+}
+
+sub plan_remove ( $self, %opts ) {
+    return $self->_build_remover->plan(%opts);
+}
+
+sub remove ( $self, %opts ) {
+    my $remover = $self->_build_remover;
+    my $plan    = $opts{plan} // $remover->plan(%opts);
+    my $res     = $remover->execute($plan);
+    if ( $res->{config_removed}{changed} ) {
+        $self->_invalidate_config_caches;
+    }
+    return $res;
 }
 
 =head1 NAME

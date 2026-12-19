@@ -6,6 +6,7 @@ use v5.36;
 # VERSION
 
 use Moo;
+use Digest::SHA ();
 use File::Basename qw(basename);
 use File::Path qw(remove_tree);
 use File::Spec;
@@ -15,9 +16,10 @@ use Types::Standard qw(Bool ConsumerOf InstanceOf Int Maybe Num Str);
 use AI::SaveTheModels::Downloader::Curl;
 use AI::SaveTheModels::Downloader::HTTPTiny;
 use AI::SaveTheModels::Integrity::Ledger;
-use AI::SaveTheModels::Platform qw(acquire_lock release_lock);
+use AI::SaveTheModels::Platform qw(is_win with_locks);
 use AI::SaveTheModels::Security qw(
   assert_not_symlink
+  atomic_replace
   create_private_tempdir
   file_size_nosymlink
   sanitize_print
@@ -25,6 +27,9 @@ use AI::SaveTheModels::Security qw(
 use AI::SaveTheModels::Transfer::QueueItem;
 use AI::SaveTheModels::Transfer::Worker;
 use AI::SaveTheModels::UI::Progress;
+
+my $VERIFY_CHUNK_BYTES = 8 * 1024 * 1024;
+my $WIN_MAX_WORKERS    = 32;
 
 has models_dir => (
     is       => 'ro',
@@ -36,7 +41,12 @@ has parallel => (
     is      => 'ro',
     isa     => Int,
     default => sub { 1 },
-    coerce  => sub { my $v = int( $_[0] // 1 ); $v < 1 ? 1 : $v },
+    coerce  => sub {
+        my $v = int( $_[0] // 1 );
+        $v = 1 if $v < 1;
+        $v = $WIN_MAX_WORKERS if is_win() && $v > $WIN_MAX_WORKERS;
+        return $v;
+    },
 );
 
 has verify => (
@@ -158,15 +168,74 @@ sub _normalize_queue ( $self, $raw_items ) {
     return \@queue;
 }
 
-sub _terminate_active ( $active_ref ) {
+sub _terminate_active ($active_ref) {
     for my $slot ( keys %$active_ref ) {
         my $w = delete $active_ref->{$slot};
+        if ( my $vfh = delete $w->{verify_fh} ) {
+            close($vfh);
+        }
         if ( $w->{proc} && $w->{proc}->alive ) {
             eval { $w->{proc}->die };
         }
         $w->{cleanup}->() if $w->{cleanup};
     }
     return;
+}
+
+sub _step_incremental_verify ( $self, $w, $ledger ) {
+    my $vfh = $w->{verify_fh};
+    my $n   = sysread( $vfh, my $buf, $VERIFY_CHUNK_BYTES );
+
+    if ( defined($n) && $n > 0 ) {
+        $w->{sha}->add($buf);
+        $w->{hashed_bytes} += $n;
+        return { done => 0, hashed => $w->{hashed_bytes} };
+    }
+
+    # EOF or read error: ALWAYS close handle first (required on Windows before rename/unlink)
+    my $read_err = !defined($n) ? "$!" : '';
+    close( delete $w->{verify_fh} );
+
+    my $item = $w->{job}{item};
+    my $part = $item->part_path;
+    my $dest = $item->dest;
+
+    if ( length $read_err ) {
+        return { done => 1, ok => 0, corrupt => 0, error => "read error during SHA256 verify: $read_err" };
+    }
+    if ( $w->{hashed_bytes} != $w->{total_size} ) {
+        return {
+            done    => 1,
+            ok      => 0,
+            corrupt => 1,
+            error   => "size changed during SHA256 verify (hashed=$w->{hashed_bytes} expected=$w->{total_size})",
+        };
+    }
+
+    my $actual_sha = lc( $w->{sha}->hexdigest );
+    my $exp_sha    = $item->sha256;
+    if ( $actual_sha ne $exp_sha ) {
+        return {
+            done    => 1,
+            ok      => 0,
+            corrupt => 1,
+            error   => "SHA256 mismatch (got=$actual_sha expected=$exp_sha)",
+        };
+    }
+
+    assert_not_symlink($dest);
+    assert_not_symlink($part);
+    if ( !atomic_replace( $part, $dest ) ) {
+        return { done => 1, ok => 0, corrupt => 0, error => "atomic_replace failed: $!" };
+    }
+
+    $ledger->record( $dest, $exp_sha ) if defined $ledger;
+    return {
+        done     => 1,
+        ok       => 1,
+        verified => 1,
+        size     => $w->{total_size},
+    };
 }
 
 sub _run_batch_async ( $self, $queue, $max_workers, $label, $stop_sig_ref ) {
@@ -189,7 +258,6 @@ sub _run_batch_async ( $self, $queue, $max_workers, $label, $stop_sig_ref ) {
     my @succeeded;
     my @failed;
 
-    # Pre-check cached/verified files before launching external processes
     for my $item (@$queue) {
         last if length $$stop_sig_ref;
         my $chk = $worker->check_existing( $item, $ledger );
@@ -223,150 +291,273 @@ sub _run_batch_async ( $self, $queue, $max_workers, $label, $stop_sig_ref ) {
     my %active;
     my $last_render = 0;
 
-    while ( @pending || %active ) {
-        if ( length $$stop_sig_ref ) {
-            _terminate_active( \%active );
-            $ui->clear_dashboard;
-            $ledger->flush;
-            last;
-        }
-
-        my $now = time();
-
-        # Spawn ready pending items into free worker slots
-        my @still_waiting;
-        while ( @pending && @free_slots && !( $self->fail_fast && @failed ) && !length($$stop_sig_ref) ) {
-            my $job = shift @pending;
-            if ( $job->{next_try_at} > $now ) {
-                push @still_waiting, $job;
-                next;
-            }
-            my $slot = shift @free_slots;
-            my $item = $job->{item};
-            my $part = $item->part_path;
-            assert_not_symlink($part);
-            unlink $part if $job->{round} == 2 && $job->{attempt} == 1 && -f $part;
-
-            my $spawned = eval {
-                $dl->spawn_download(
-                    $item->url,
-                    $part,
-                    resume  => ( $job->{round} == 1 ? 1 : 0 ),
-                    timeout => $self->timeout,
-                );
-            };
-            if ( !$spawned || $@ ) {
-                my $err = $@ || 'spawn failed';
-                chomp $err;
-                push @free_slots, $slot;
-                @free_slots = sort { $a <=> $b } @free_slots;
-                $job->{last_error} = $err;
-                $ui->done_files( $ui->done_files + 1 );
-                $ui->fail_count( $ui->fail_count + 1 );
-                $ui->log_event( "!!  [FAIL] " . $item->dest . ": $err", 1 );
-                push @failed, { item => $item, error => $err };
-                next;
+    eval {
+        while ( @pending || %active ) {
+            if ( length $$stop_sig_ref ) {
+                _terminate_active( \%active );
+                $ui->clear_dashboard;
+                $ledger->flush;
+                last;
             }
 
-            $active{$slot} = {
-                slot    => $slot,
-                job     => $job,
-                proc    => $spawned->{proc},
-                cleanup => $spawned->{cleanup},
-            };
-            $ui->set_slot( $slot, $item, 'DL' );
-        }
-        unshift @pending, @still_waiting if @still_waiting;
+            my $now = time();
 
-        # Poll active Proc::Background workers (~4 Hz) and reap completed processes
-        my $reaped = 0;
-        for my $slot ( sort { $a <=> $b } keys %active ) {
-            my $w    = $active{$slot};
-            my $item = $w->{job}{item};
-            my $part = $item->part_path;
+            # Spawn ready pending items into free worker slots
+            my @still_waiting;
+            while ( @pending && @free_slots && !( $self->fail_fast && @failed ) && !length($$stop_sig_ref) ) {
+                my $job = shift @pending;
+                if ( $job->{next_try_at} > $now ) {
+                    push @still_waiting, $job;
+                    next;
+                }
+                my $slot = shift @free_slots;
+                my $item = $job->{item};
+                my $part = $item->part_path;
+                assert_not_symlink($part);
+                unlink $part if $job->{round} == 2 && $job->{attempt} == 1 && -f $part;
 
-            if ( $w->{proc}->alive ) {
-                my $cur = file_size_nosymlink($part) // 0;
-                $ui->update_slot( $slot, $cur, 'DL' );
-                next;
-            }
-
-            $reaped++;
-            delete $active{$slot};
-            my $wait_status = $w->{proc}->wait;
-            $w->{cleanup}->() if $w->{cleanup};
-            $ui->clear_slot($slot);
-            @free_slots = sort { $a <=> $b } ( @free_slots, $slot );
-
-            my $cls = $dl->can('classify_exit')
-              ? $dl->classify_exit($wait_status)
-              : { ok => ( $wait_status == 0 ? 1 : 0 ), exit_code => ( $wait_status >> 8 ), reset_range => 0, error => "exit " . ( $wait_status >> 8 ) };
-
-            my $job = $w->{job};
-            if ( $cls->{ok} ) {
-                my $vp = $worker->verify_and_promote( $item, $part, $ledger );
-                if ( $vp->{ok} ) {
-                    $ui->done_files( $ui->done_files + 1 );
-                    $ui->done_bytes( $ui->done_bytes + ( $vp->{size} // 0 ) );
-                    my $tag = $vp->{verified} ? 'DONE+VERIFIED' : 'DONE';
-                    $ui->log_event(
-                        sprintf(
-                            '==> [%s] %s/%s (%s)',
-                            $tag,
-                            $item->model_id,
-                            basename( $item->dest ),
-                            $ui->fmt_size( $vp->{size} // 0 )
-                        )
+                my $spawned = eval {
+                    $dl->spawn_download(
+                        $item->url,
+                        $part,
+                        resume  => ( $job->{round} == 1 ? 1 : 0 ),
+                        timeout => $self->timeout,
                     );
-                    push @succeeded, { item => $item, verified => $vp->{verified}, size => $vp->{size} };
+                };
+                if ( !$spawned || $@ ) {
+                    my $err = $@ || 'spawn failed';
+                    chomp $err;
+                    push @free_slots, $slot;
+                    @free_slots = sort { $a <=> $b } @free_slots;
+                    $job->{last_error} = $err;
+                    $ui->done_files( $ui->done_files + 1 );
+                    $ui->fail_count( $ui->fail_count + 1 );
+                    $ui->log_event( '!!  [FAIL] ' . $item->dest . ": $err", 1 );
+                    push @failed, { item => $item, error => $err };
                     next;
                 }
 
-                # Verification failed -> unlink corrupted .part and retry Round 2 if eligible
-                $job->{last_error} = $vp->{error};
-                unlink $part if $vp->{corrupt} && -f $part;
-                if ( $vp->{corrupt} && $job->{round} < $job->{max_rounds} ) {
-                    $job->{round}++;
-                    $job->{attempt}     = 1;
-                    $job->{next_try_at} = 0;
-                    push @pending, $job;
-                    next;
+                $active{$slot} = {
+                    slot    => $slot,
+                    state   => 'DL',
+                    job     => $job,
+                    proc    => $spawned->{proc},
+                    cleanup => $spawned->{cleanup},
+                };
+                $ui->set_slot( $slot, $item, 'DL' );
+            }
+            unshift @pending, @still_waiting if @still_waiting;
+
+            # Poll active Proc::Background downloads and incremental SHA256 verifiers
+            my $reaped        = 0;
+            my $verifying_any = 0;
+
+            for my $slot ( sort { $a <=> $b } keys %active ) {
+                last if length $$stop_sig_ref;
+                my $w    = $active{$slot};
+                my $job  = $w->{job};
+                my $item = $job->{item};
+                my $part = $item->part_path;
+
+                if ( $w->{state} eq 'DL' ) {
+                    if ( $w->{proc}->alive ) {
+                        my $cur = file_size_nosymlink($part) // 0;
+                        $ui->update_slot( $slot, $cur, 'DL' );
+                        next;
+                    }
+
+                    my $wait_status = $w->{proc}->wait;
+                    ( delete $w->{cleanup} )->() if $w->{cleanup};
+                    delete $w->{proc};
+
+                    my $cls = $dl->can('classify_exit')
+                      ? $dl->classify_exit($wait_status)
+                      : {
+                        ok          => ( $wait_status == 0 ? 1 : 0 ),
+                        exit_code   => ( $wait_status >> 8 ),
+                        reset_range => 0,
+                        error       => 'exit ' . ( $wait_status >> 8 ),
+                      };
+
+                    if ( !$cls->{ok} ) {
+                        $reaped++;
+                        delete $active{$slot};
+                        $ui->clear_slot($slot);
+                        @free_slots = sort { $a <=> $b } ( @free_slots, $slot );
+
+                        $job->{last_error} = $cls->{error};
+                        unlink $part if $cls->{reset_range} && -f $part;
+                        if ( $job->{attempt} < $self->retries ) {
+                            my $delay = $self->backoff_base * ( 2**( $job->{attempt} - 1 ) );
+                            $delay = 60 if $delay > 60;
+                            $job->{attempt}++;
+                            $job->{next_try_at} = time() + $delay;
+                            push @pending, $job;
+                            next;
+                        }
+
+                        $ui->done_files( $ui->done_files + 1 );
+                        $ui->fail_count( $ui->fail_count + 1 );
+                        $ui->log_event(
+                            sprintf( '!!  [FAIL] %s: %s', $item->dest, sanitize_print( $job->{last_error} ) ),
+                            1
+                        );
+                        push @failed, { item => $item, error => $job->{last_error} };
+                        next;
+                    }
+
+                    # Download succeeded: validate byte length and transition to VERIFY or promote directly
+                    assert_not_symlink( $item->dest );
+                    assert_not_symlink($part);
+                    my $actual_sz = file_size_nosymlink($part);
+                    my $exp_sz    = $item->size;
+
+                    if ( !defined($actual_sz) || ( defined($exp_sz) && $actual_sz != $exp_sz ) ) {
+                        $reaped++;
+                        delete $active{$slot};
+                        $ui->clear_slot($slot);
+                        @free_slots = sort { $a <=> $b } ( @free_slots, $slot );
+
+                        $job->{last_error} = !defined($actual_sz)
+                          ? "staged part file missing '$part'"
+                          : "size mismatch (got=$actual_sz expected=$exp_sz)";
+                        unlink $part if -f $part;
+                        if ( $job->{round} < $job->{max_rounds} ) {
+                            $job->{round}++;
+                            $job->{attempt}     = 1;
+                            $job->{next_try_at} = 0;
+                            push @pending, $job;
+                            next;
+                        }
+                        $ui->done_files( $ui->done_files + 1 );
+                        $ui->fail_count( $ui->fail_count + 1 );
+                        $ui->log_event( sprintf( '!!  [FAIL] %s: %s', $item->dest, $job->{last_error} ), 1 );
+                        push @failed, { item => $item, error => $job->{last_error} };
+                        next;
+                    }
+
+                    if ( $self->verify && length( $item->sha256 ) == 64 ) {
+                        if ( open my $vfh, '<:raw', $part ) {
+                            $w->{state}        = 'VERIFY';
+                            $w->{verify_fh}    = $vfh;
+                            $w->{sha}          = Digest::SHA->new(256);
+                            $w->{hashed_bytes} = 0;
+                            $w->{total_size}   = $actual_sz;
+                            $ui->update_slot( $slot, 0, 'VERIFY' );
+                            # Fall through to run the first chunk immediately on this tick
+                        }
+                        else {
+                            $reaped++;
+                            delete $active{$slot};
+                            $ui->clear_slot($slot);
+                            @free_slots = sort { $a <=> $b } ( @free_slots, $slot );
+                            $job->{last_error} = "cannot open '$part' for SHA256 verify: $!";
+                            $ui->done_files( $ui->done_files + 1 );
+                            $ui->fail_count( $ui->fail_count + 1 );
+                            $ui->log_event( sprintf( '!!  [FAIL] %s: %s', $item->dest, $job->{last_error} ), 1 );
+                            push @failed, { item => $item, error => $job->{last_error} };
+                            next;
+                        }
+                    }
+                    else {
+                        $reaped++;
+                        delete $active{$slot};
+                        $ui->clear_slot($slot);
+                        @free_slots = sort { $a <=> $b } ( @free_slots, $slot );
+
+                        if ( atomic_replace( $part, $item->dest ) ) {
+                            $ui->done_files( $ui->done_files + 1 );
+                            $ui->done_bytes( $ui->done_bytes + $actual_sz );
+                            $ui->log_event(
+                                sprintf(
+                                    '==> [DONE] %s/%s (%s)',
+                                    $item->model_id,
+                                    basename( $item->dest ),
+                                    $ui->fmt_size($actual_sz)
+                                )
+                            );
+                            push @succeeded, { item => $item, verified => 0, size => $actual_sz };
+                        }
+                        else {
+                            $job->{last_error} = "atomic_replace failed: $!";
+                            $ui->done_files( $ui->done_files + 1 );
+                            $ui->fail_count( $ui->fail_count + 1 );
+                            $ui->log_event( sprintf( '!!  [FAIL] %s: %s', $item->dest, $job->{last_error} ), 1 );
+                            push @failed, { item => $item, error => $job->{last_error} };
+                        }
+                        next;
+                    }
+                }
+
+                if ( $w->{state} eq 'VERIFY' ) {
+                    my $vres = $self->_step_incremental_verify( $w, $ledger );
+                    if ( !$vres->{done} ) {
+                        $verifying_any = 1;
+                        $ui->update_slot( $slot, $vres->{hashed}, 'VERIFY' );
+                        next;
+                    }
+
+                    $reaped++;
+                    delete $active{$slot};
+                    $ui->clear_slot($slot);
+                    @free_slots = sort { $a <=> $b } ( @free_slots, $slot );
+
+                    if ( $vres->{ok} ) {
+                        $ui->done_files( $ui->done_files + 1 );
+                        $ui->done_bytes( $ui->done_bytes + ( $vres->{size} // 0 ) );
+                        $ui->log_event(
+                            sprintf(
+                                '==> [DONE+VERIFIED] %s/%s (%s)',
+                                $item->model_id,
+                                basename( $item->dest ),
+                                $ui->fmt_size( $vres->{size} // 0 )
+                            )
+                        );
+                        push @succeeded, { item => $item, verified => 1, size => $vres->{size} };
+                        next;
+                    }
+
+                    $job->{last_error} = $vres->{error};
+                    unlink $part if $vres->{corrupt} && -f $part;
+                    if ( $vres->{corrupt} && $job->{round} < $job->{max_rounds} ) {
+                        $job->{round}++;
+                        $job->{attempt}     = 1;
+                        $job->{next_try_at} = 0;
+                        push @pending, $job;
+                        next;
+                    }
+
+                    $ui->done_files( $ui->done_files + 1 );
+                    $ui->fail_count( $ui->fail_count + 1 );
+                    $ui->log_event(
+                        sprintf( '!!  [FAIL] %s: %s', $item->dest, sanitize_print( $job->{last_error} ) ),
+                        1
+                    );
+                    push @failed, { item => $item, error => $job->{last_error} };
                 }
             }
-            else {
-                $job->{last_error} = $cls->{error};
-                unlink $part if $cls->{reset_range} && -f $part;
-                if ( $job->{attempt} < $self->retries ) {
-                    my $delay = $self->backoff_base * ( 2**( $job->{attempt} - 1 ) );
-                    $delay = 60 if $delay > 60;
-                    $job->{attempt}++;
-                    $job->{next_try_at} = time() + $delay;
-                    push @pending, $job;
-                    next;
-                }
+
+            $ledger->flush_if_due(30);
+
+            $now = time();
+            if ( $ui->enabled && ( $reaped || ( $now - $last_render ) >= 0.25 ) ) {
+                $ui->render;
+                $last_render = $now;
             }
 
-            $ui->done_files( $ui->done_files + 1 );
-            $ui->fail_count( $ui->fail_count + 1 );
-            $ui->log_event(
-                sprintf( '!!  [FAIL] %s: %s', $item->dest, sanitize_print( $job->{last_error} ) ),
-                1
-            );
-            push @failed, { item => $item, error => $job->{last_error} };
+            last if $self->fail_fast && @failed && !%active;
+            sleep(0.05) if ( %active || @pending ) && !$reaped && !$verifying_any && !length($$stop_sig_ref);
         }
+        1;
+    } or do {
+        my $e = $@;
+        _terminate_active( \%active );
+        $ui->clear_dashboard;
+        $ledger->flush;
+        die $e;
+    };
 
-        $ledger->flush_if_due(30);
-
-        $now = time();
-        if ( $ui->enabled && ( $reaped || ( $now - $last_render ) >= 0.25 ) ) {
-            $ui->render;
-            $last_render = $now;
-        }
-
-        last if $self->fail_fast && @failed && !%active;
-        sleep(0.05) if ( %active || @pending ) && !$reaped && !length($$stop_sig_ref);
-    }
-
+    _terminate_active( \%active );
     $ui->clear_dashboard;
     $ledger->flush;
 
@@ -446,82 +637,92 @@ sub run ( $self, $raw_items ) {
     } unless @$queue;
 
     my $lock_path = File::Spec->catfile( $self->models_dir, '.stm.lock' );
-    my $lock      = acquire_lock($lock_path);
 
-    my $stop_sig = '';
-    local $SIG{INT}   = sub { $stop_sig ||= 'INT'; };
-    local $SIG{TERM}  = sub { $stop_sig ||= 'TERM'; };
-    local $SIG{HUP}   = sub { $stop_sig ||= 'HUP'; };
-    local $SIG{BREAK} = sub { $stop_sig ||= 'BREAK'; } if exists $SIG{BREAK};
+    return with_locks(
+        [$lock_path],
+        sub {
+            # Reload ledger inside lock so concurrent mutations are never overwritten
+            $self->ledger->reload;
 
-    my ( $all_ok, $cur_failed ) = ( [], [] );
-    my $use_async = $self->downloader->can('spawn_download') ? 1 : 0;
+            my $stop_sig = '';
+            local $SIG{INT}   = sub { $stop_sig ||= 'INT'; };
+            local $SIG{TERM}  = sub { $stop_sig ||= 'TERM'; };
+            local $SIG{HUP}   = sub { $stop_sig ||= 'HUP'; };
+            local $SIG{BREAK} = sub { $stop_sig ||= 'BREAK'; } if exists $SIG{BREAK};
 
-    eval {
-        my ( $ok1, $fail1 ) =
-          $use_async
-          ? $self->_run_batch_async( $queue, $self->parallel, 'Overall', \$stop_sig )
-          : $self->_run_batch_sync( $queue, 'Overall', \$stop_sig );
+            my ( $all_ok, $cur_failed ) = ( [], [] );
+            my $use_async = $self->downloader->can('spawn_download') ? 1 : 0;
 
-        push @$all_ok, @$ok1;
-        $cur_failed = $fail1;
+            eval {
+                my ( $ok1, $fail1 ) =
+                  $use_async
+                  ? $self->_run_batch_async( $queue, $self->parallel, 'Overall', \$stop_sig )
+                  : $self->_run_batch_sync( $queue, 'Overall', \$stop_sig );
 
-        if (  !$self->fail_fast
-            && !length($stop_sig)
-            && $self->retry_passes > 0
-            && @$cur_failed )
-        {
-            for my $pass ( 1 .. $self->retry_passes ) {
-                last unless @$cur_failed && !length($stop_sig);
-                if ( $self->retry_wait > 0 ) {
-                    my $until = time() + $self->retry_wait;
-                    while ( time() < $until && !length($stop_sig) ) {
-                        sleep(0.1);
+                push @$all_ok, @$ok1;
+                $cur_failed = $fail1;
+
+                if (  !$self->fail_fast
+                    && !length($stop_sig)
+                    && $self->retry_passes > 0
+                    && @$cur_failed )
+                {
+                    for my $pass ( 1 .. $self->retry_passes ) {
+                        last unless @$cur_failed && !length($stop_sig);
+                        if ( $self->retry_wait > 0 ) {
+                            my $until = time() + $self->retry_wait;
+                            while ( time() < $until && !length($stop_sig) ) {
+                                sleep(0.1);
+                            }
+                        }
+                        last if length $stop_sig;
+
+                        my @retry_items = map { $_->{item} } @$cur_failed;
+                        my $rw = $self->parallel > 2 ? 2 : $self->parallel;
+                        my ( $ok_r, $fail_r ) =
+                          $use_async
+                          ? $self->_run_batch_async(
+                            \@retry_items, $rw, "Retry $pass/" . $self->retry_passes, \$stop_sig
+                          )
+                          : $self->_run_batch_sync(
+                            \@retry_items, "Retry $pass/" . $self->retry_passes, \$stop_sig
+                          );
+
+                        push @$all_ok, @$ok_r;
+                        $cur_failed = $fail_r;
                     }
                 }
-                last if length $stop_sig;
+            };
+            my $err = $@;
 
-                my @retry_items = map { $_->{item} } @$cur_failed;
-                my $rw = $self->parallel > 2 ? 2 : $self->parallel;
-                my ( $ok_r, $fail_r ) =
-                  $use_async
-                  ? $self->_run_batch_async( \@retry_items, $rw, "Retry $pass/" . $self->retry_passes, \$stop_sig )
-                  : $self->_run_batch_sync( \@retry_items, "Retry $pass/" . $self->retry_passes, \$stop_sig );
-
-                push @$all_ok, @$ok_r;
-                $cur_failed = $fail_r;
+            $self->ledger->flush;
+            if ( defined $self->_cfg_dir && -d $self->_cfg_dir ) {
+                remove_tree( $self->_cfg_dir, { safe => 1 } );
+                $self->_cfg_dir(undef);
             }
+
+            die $err if $err;
+
+            if ( length $stop_sig ) {
+                return {
+                    ok          => 0,
+                    succeeded   => $all_ok,
+                    failed      => $cur_failed,
+                    interrupted => 1,
+                    signal      => $stop_sig,
+                    exit_code   => ( $stop_sig eq 'INT' ? 130 : 143 ),
+                };
+            }
+
+            return {
+                ok          => ( @$cur_failed == 0 ) ? 1 : 0,
+                succeeded   => $all_ok,
+                failed      => $cur_failed,
+                interrupted => 0,
+                exit_code   => ( @$cur_failed == 0 ) ? 0 : 1,
+            };
         }
-    };
-    my $err = $@;
-
-    $self->ledger->flush;
-    release_lock($lock);
-    if ( defined $self->_cfg_dir && -d $self->_cfg_dir ) {
-        remove_tree( $self->_cfg_dir, { safe => 1 } );
-        $self->_cfg_dir(undef);
-    }
-
-    die $err if $err;
-
-    if ( length $stop_sig ) {
-        return {
-            ok          => 0,
-            succeeded   => $all_ok,
-            failed      => $cur_failed,
-            interrupted => 1,
-            signal      => $stop_sig,
-            exit_code   => ( $stop_sig eq 'INT' ? 130 : 143 ),
-        };
-    }
-
-    return {
-        ok          => ( @$cur_failed == 0 ) ? 1 : 0,
-        succeeded   => $all_ok,
-        failed      => $cur_failed,
-        interrupted => 0,
-        exit_code   => ( @$cur_failed == 0 ) ? 0 : 1,
-    };
+    );
 }
 
 =head1 NAME
@@ -531,9 +732,10 @@ AI::SaveTheModels::Transfer::Pool - Cross-platform Proc::Background parallel dow
 =head1 DESCRIPTION
 
 Supervises concurrent resumable file downloads across POSIX and Windows using
-L<Proc::Background>, enforcing exclusive C<.stm.lock> locking, queue
-deduplication, periodic C<.verified_hashes.json> flushing, signal-safe teardown,
-and automatic end-of-batch cooldown retry passes.
+L<Proc::Background> and incremental non-blocking SHA256 verification, enforcing
+PID-reentrant C<.stm.lock> locking, queue deduplication, periodic
+C<.verified_hashes.json> flushing, signal-safe teardown, and automatic
+end-of-batch cooldown retry passes.
 
 =head1 AUTHOR
 

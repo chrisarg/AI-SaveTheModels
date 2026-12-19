@@ -8,7 +8,7 @@ Modern, CPAN-ready, cross-platform Perl distribution (`AI::SaveTheModels`) and u
 
 ## Key Capabilities
 
-- **Unified `stm` CLI & Programmatic Perl API:** Replaces v1's separate scripts with a clean git-style `CLI::Osprey` interface (`init`, `doctor`, `build`, `pull`, `verify`, `scan`, `check-updates`, `run`, `list`, `size`, `manifest`, `export-launcher`) backed by the reusable `AI::SaveTheModels` Perl library.
+- **Unified `stm` CLI & Programmatic Perl API:** Replaces v1's separate scripts with a clean git-style `CLI::Osprey` interface (`init`, `doctor`, `build`, `pull`, `verify`, `scan`, `check-updates`, `run`, `list`, `size`, `manifest`, `export-launcher`, `remove` / `rm`) backed by the reusable `AI::SaveTheModels` Perl library.
 - **Seamless v1 Compatibility + Bundled Hardware Profiles:** Reads v1 `ai_config.yaml` files directly without modification, or generates ready-to-use v2 configs via `stm init --profile <name>` across 10 bundled GPU/CPU profiles (`volta-12gb`, `pascal-12gb`, `turing-16gb`, `ampere-24gb`, `ada-24gb`, `blackwell-32gb`, `apple-silicon`, `vulkan`, `rocm`, `cpu-only`).
 - **Pluggable Model Sources (`Role::Source`):**
   - **Hugging Face Hub (`Source::HuggingFace`):** `/api/models`, recursive `/tree/main`, `lfs.oid` SHA256 digests, dual-license-aware permissive SPDX filtering.
@@ -92,6 +92,10 @@ stm run qwen3-14b --quant Q8_0 -c 32768
 
 # 7. Optional: export a standalone zero-dependency run_model.pl launcher:
 stm export-launcher --config ai_config.yaml --dir ~/local-ai
+
+# 8. Reclaim disk space safely (dry-run preview, per-quant pruning, orphans, or engines):
+stm rm --models qwen3-14b --keep-default-quant --dry-run
+stm rm --parts --yes
 ```
 
 ---
@@ -156,6 +160,33 @@ engines:
     sha256: "<64-char-sha256>"
     binary: tool-cli
     launch_template: ['{binary}', '--model', '{model_path}', '--port', '{port}', '{flags}', '{extra_args}']
+```
+
+---
+
+## Removing Models, Quantizations & Engines (`stm remove` / `stm rm`)
+
+`stm remove` (alias `stm rm`) uses a safe two-phase plan-and-confirm workflow (interactive `[y/N]` prompt on TTYs, `--dry-run` for previews, `--yes` for scripts) protected by PID-reentrant `.stm.lock` / `.stm.base.lock` / `<config>.lock` advisory locks:
+
+```bash
+# Preview exact paths and bytes before deleting anything:
+stm rm --models qwen3-14b --dry-run
+
+# Reclaim 40-70% space by pruning non-default GGUF quants (keeps all shards of default quant + mmproj/aux):
+stm rm --models qwen3-14b --keep-default-quant
+stm rm --models qwen3-14b --quant BF16
+
+# Clean up interrupted *.part staging files or unconfigured orphan model directories:
+stm rm --parts
+stm rm --orphans --dry-run
+
+# Remove a model from disk AND excise its entry from ai_config.yaml (preserving comments):
+stm rm --models qwen3-14b --from-config
+
+# Reset an engine's CMake/Cargo build directory (keeps git clone) or remove engine completely:
+stm rm --engines llama.cpp --build-only
+stm rm --engines llama.cpp                     # preserves <dir>/archives/ by default
+stm rm --engines llama.cpp --include-archives  # also deletes offline source/release tarballs
 ```
 
 ---

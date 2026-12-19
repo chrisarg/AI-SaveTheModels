@@ -7,9 +7,10 @@ use v5.36;
 
 use Exporter qw(import);
 use Config qw(%Config);
+use Cwd qw(realpath);
 use Errno qw(EWOULDBLOCK EAGAIN);
 use Fcntl qw(:flock O_CREAT O_RDWR);
-use File::Basename qw(dirname);
+use File::Basename qw(basename dirname);
 use File::Path qw(make_path);
 use File::Spec;
 use IPC::Run3 qw(run3);
@@ -37,7 +38,10 @@ our @EXPORT_OK = qw(
   term_cols
   acquire_lock
   release_lock
+  with_locks
 );
+
+my %HELD_LOCKS;
 
 my %DEFAULT_ALIEN_PROVIDERS = (
     curl  => ['Alien::curl'],
@@ -379,18 +383,55 @@ sub term_cols () {
     return 80;
 }
 
-sub acquire_lock ($lock_path) {
+sub _canonical_lock_key ($lock_path) {
+    my $abs = File::Spec->rel2abs($lock_path);
+    my $dir = dirname($abs);
+    my $base = basename($abs);
+    my $real_dir = ( -d $dir ) ? realpath($dir) : undef;
+    my $norm_dir = defined($real_dir) ? $real_dir : File::Spec->canonpath($dir);
+    my $key = File::Spec->catfile( $norm_dir, $base );
+    if ( is_win() ) {
+        $key =~ s{\\}{/}g;
+        $key = lc($key);
+    }
+    return $key;
+}
+
+sub acquire_lock ( $lock_path, %opts ) {
     assert_not_symlink($lock_path);
+    my $reentrant = $opts{reentrant} ? 1 : 0;
+    my $key       = _canonical_lock_key($lock_path);
+
+    if ( $reentrant && exists $HELD_LOCKS{$key} ) {
+        my $held = $HELD_LOCKS{$key};
+        if ( $held->{pid} == $$ ) {
+            $held->{refcount}++;
+            return { key => $key, path => $lock_path, reentrant => 1 };
+        }
+        # Stale table entry inherited across fork: drop without unlocking parent's handle
+        delete $HELD_LOCKS{$key};
+    }
+
     my $dir = dirname($lock_path);
     make_path($dir) if length($dir) && $dir ne '.' && !-d $dir;
+    # Re-compute canonical key in case $dir was newly created above
+    $key = _canonical_lock_key($lock_path);
 
     my $flags = O_CREAT | O_RDWR;
     my $nofollow = eval { Fcntl::O_NOFOLLOW() };
     $flags |= $nofollow if defined $nofollow && !$@;
 
-    sysopen( my $fh, $lock_path, $flags, 0600 )
+    sysopen( my $fh, $lock_path, $flags, oct('0600') )
       or die "ERROR: Cannot open lockfile '$lock_path': $!\n";
-    chmod 0600, $lock_path unless is_win();
+    chmod oct('0600'), $lock_path unless is_win();
+
+    if ( !is_win() ) {
+        eval {
+            my $fd_flags = fcntl( $fh, Fcntl::F_GETFD(), 0 );
+            fcntl( $fh, Fcntl::F_SETFD(), $fd_flags | Fcntl::FD_CLOEXEC() )
+              if defined $fd_flags;
+        };
+    }
 
     if ( !flock( $fh, LOCK_EX | LOCK_NB ) ) {
         my $err = $!;
@@ -411,14 +452,82 @@ sub acquire_lock ($lock_path) {
     print {$fh} "$$\n";
     $fh->flush if $fh->can('flush');
 
-    return { fh => $fh, path => $lock_path };
+    if ($reentrant) {
+        $HELD_LOCKS{$key} = {
+            fh       => $fh,
+            path     => $lock_path,
+            pid      => $$,
+            refcount => 1,
+        };
+        return { key => $key, fh => $fh, path => $lock_path, reentrant => 0 };
+    }
+
+    return { fh => $fh, path => $lock_path, reentrant => 0 };
 }
 
 sub release_lock ($lock) {
-    return unless ref($lock) eq 'HASH' && $lock->{fh};
-    flock( $lock->{fh}, LOCK_UN );
-    close( delete $lock->{fh} );
-    return 1;
+    return unless ref($lock) eq 'HASH';
+    my $key = $lock->{key};
+    if ( defined $key && exists $HELD_LOCKS{$key} ) {
+        my $held = $HELD_LOCKS{$key};
+        if ( $held->{pid} != $$ ) {
+            delete $HELD_LOCKS{$key};
+            return;
+        }
+        $held->{refcount}--;
+        return 1 if $held->{refcount} > 0;
+        delete $HELD_LOCKS{$key};
+        if ( my $fh = delete $held->{fh} ) {
+            flock( $fh, LOCK_UN );
+            close($fh);
+        }
+        return 1;
+    }
+    if ( $lock->{fh} ) {
+        flock( $lock->{fh}, LOCK_UN );
+        close( delete $lock->{fh} );
+        return 1;
+    }
+    return;
+}
+
+sub with_locks ( $lock_paths_ref, $code ) {
+    my %by_key;
+    for my $p ( grep { defined && length } @{ $lock_paths_ref // [] } ) {
+        my $k = _canonical_lock_key($p);
+        $by_key{$k} //= $p;
+    }
+    my @ordered_paths = map { $by_key{$_} } sort keys %by_key;
+    return $code->() unless @ordered_paths;
+
+    my @acquired;
+    my $want = wantarray;
+    my ( @ret, $sret );
+
+    local $@;
+    my $ok = eval {
+        for my $p (@ordered_paths) {
+            push @acquired, acquire_lock( $p, reentrant => 1 );
+        }
+        if ($want) {
+            @ret = $code->();
+        }
+        elsif ( defined $want ) {
+            $sret = $code->();
+        }
+        else {
+            $code->();
+        }
+        1;
+    };
+    my $err = $@;
+
+    for my $lk ( reverse @acquired ) {
+        eval { release_lock($lk) };
+    }
+
+    die $err unless $ok;
+    return $want ? @ret : $sret;
 }
 
 =head1 NAME

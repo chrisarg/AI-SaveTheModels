@@ -38,6 +38,16 @@ sub _sanitize_entry ($e) {
     };
 }
 
+sub save ( $self, $entries_ref ) {
+    my %clean_map;
+    for my $id ( keys %{ $entries_ref // {} } ) {
+        my $clean = _sanitize_entry( $entries_ref->{$id} );
+        $clean_map{$id} = $clean if $clean;
+    }
+    atomic_write_raw( $self->catalog_path, encode_json( \%clean_map ) );
+    return \%clean_map;
+}
+
 sub merge_and_save ( $self, $new_entries, %opts ) {
     my $prune = exists $opts{prune} ? $opts{prune} : 1;
     my $raw   = $self->load;

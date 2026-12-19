@@ -22,6 +22,8 @@ subcommand list              => 'AI::SaveTheModels::CLI::Cmd::List';
 subcommand size              => 'AI::SaveTheModels::CLI::Cmd::Size';
 subcommand manifest          => 'AI::SaveTheModels::CLI::Cmd::Manifest';
 subcommand 'export-launcher' => 'AI::SaveTheModels::CLI::Cmd::ExportLauncher';
+subcommand remove            => 'AI::SaveTheModels::CLI::Cmd::Remove';
+subcommand rm                => 'AI::SaveTheModels::CLI::Cmd::Remove';
 
 sub run ($self) {
     print $self->osprey_usage;
@@ -36,7 +38,7 @@ AI::SaveTheModels::CLI - Unified CLI::Osprey root command (stm)
 
 Dispatches C<stm> subcommands: C<init>, C<doctor>, C<build>, C<pull>,
 C<verify>, C<scan>, C<check-updates>, C<run>, C<list>, C<size>, C<manifest>,
-and C<export-launcher>.
+C<export-launcher>, and C<remove> (alias C<rm>).
 
 =head1 AUTHOR
 

@@ -7,6 +7,7 @@ use v5.36;
 
 use Type::Library -base, -declare => qw(
   SafeId
+  SafeEngineId
   SafeFilename
   HttpsUrl
   Sha256Hex
@@ -44,6 +45,15 @@ declare SafeId,
   },
   message {
     'Unsafe identifier (expected alphanumeric start, chars [A-Za-z0-9._-] only)';
+  };
+
+declare SafeEngineId,
+  as SafeId,
+  where {
+    lc($_) ne 'models' && lc($_) ne 'archives';
+  },
+  message {
+    'Unsafe or reserved engine/venv identifier (must be a SafeId and not reserved names "models" or "archives")';
   };
 
 declare SafeFilename,

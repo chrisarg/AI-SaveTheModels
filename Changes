@@ -6,3 +6,8 @@ Revision history for AI-SaveTheModels
       TheAIDB, DirectURL, Whisper), pluggable engines & builders (LlamaCpp,
       WhisperCpp, StableDiffusionCpp, Strata, PythonVenv, Generic, Alien),
       CryptX Ed25519 manifest verification, and Proc::Background transfer pool.
+    - Added `stm remove` (`stm rm`) and `AI::SaveTheModels::Remover` for safe
+      two-phase removal of models, tiers, GGUF quantizations, `.part` files,
+      orphan directories, and engines/venvs with PID-reentrant 3-lock hierarchy,
+      incremental non-blocking SHA256 pool verification, and comment-preserving
+      `--from-config` YAML excision.

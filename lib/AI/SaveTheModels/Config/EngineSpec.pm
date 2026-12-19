@@ -7,11 +7,11 @@ use v5.36;
 
 use Moo;
 use Types::Standard qw(ArrayRef Bool HashRef Maybe Str);
-use AI::SaveTheModels::Types qw(BuilderKind HttpsUrl OptionalSha256Hex SafeId);
+use AI::SaveTheModels::Types qw(BuilderKind HttpsUrl OptionalSha256Hex SafeEngineId);
 
 has id => (
     is       => 'ro',
-    isa      => SafeId,
+    isa      => SafeEngineId,
     required => 1,
 );
 
@@ -102,7 +102,7 @@ has launch_template => (
 # PythonVenv builder options
 has venv_name => (
     is      => 'ro',
-    isa     => Str,
+    isa     => SafeEngineId,
     default => sub { 'venv' },
 );
 

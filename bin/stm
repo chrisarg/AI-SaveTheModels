@@ -28,6 +28,8 @@ stm - SaveTheModels unified CLI for open-weight AI archival, verification, and l
     stm manifest export --out manifest.json
     stm verify --offline --manifest manifest.json
     stm run qwen3-14b --quant Q8_0
+    stm remove --models qwen3-14b --keep-default-quant --dry-run
+    stm rm --orphans --dry-run
     stm export-launcher
 
 =head1 DESCRIPTION
