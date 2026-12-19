@@ -13,29 +13,393 @@ exit( defined($rc) && $rc =~ /\A\d+\z/ ? int($rc) : 0 );
 
 __END__
 
+=encoding UTF-8
+
 =head1 NAME
 
 stm - SaveTheModels unified CLI for open-weight AI archival, verification, and local execution
 
 =head1 SYNOPSIS
 
-    stm doctor
+    stm doctor [--json]
+    stm init --list-profiles
     stm init --profile volta-12gb --out ai_config.yaml
-    stm list --config ai_config.yaml
-    stm size --tiers sweetspot,rag
-    stm scan --source theaidb --search Qwen --limit 5 --dry-run
-    stm pull --models bge-m3 --skip-build --skip-python --parallel 4
-    stm manifest export --out manifest.json
-    stm verify --offline --manifest manifest.json
-    stm run qwen3-14b --quant Q8_0
+    stm list [--installed] [--tiers sweetspot,rag] [--models qwen3-14b]
+    stm size [--tiers sweetspot,rag] [--models qwen3-14b]
+    stm build [--engines llama.cpp,strata] [--skip-python] [--jobs 8] [--archive]
+    stm pull [--tiers sweetspot] [--skip-build --skip-python] [--parallel 4] [--resume]
+    stm manifest keygen --key-prefix archive-key
+    stm manifest export --out manifest.json --sign-key archive-key.key.pem
+    stm verify --offline --manifest manifest.json --public-key archive-key.pub.pem
+    stm verify --source huggingface,theaidb --tiers sweetspot
+    stm scan --source theaidb --search Qwen --limit 10 --dry-run
+    stm scan --source huggingface --author answerdotai --tier encoders --append
+    stm check-updates [--tiers sweetspot]
+    stm run qwen3-14b --quant Q8_0 -c 32768
+    stm export-launcher [--out ~/local-ai/run_model.pl]
     stm remove --models qwen3-14b --keep-default-quant --dry-run
     stm rm --orphans --dry-run
-    stm export-launcher
 
 =head1 DESCRIPTION
 
-Unified git-style command-line interface for L<AI::SaveTheModels>. Run
-C<stm --help> or C<stm E<lt>subcommandE<gt> --help> for detailed usage.
+C<stm> is the unified git-style command-line interface for L<AI::SaveTheModels>
+(SaveTheModels v2), supporting open-weight model discovery, engine compilation,
+parallel resumable weight archival, online and air-gapped cryptographic
+verification, shell-free local model execution, and safe disk space reclamation
+across Linux, macOS, BSD, and Windows.
+
+C<stm> accepts existing v1 C<ai_config.yaml> catalogs directly without
+modification. Users looking for the minimal zero-CPAN-stack standalone edition
+(C<setup_ai.pl> and C<scan_hf_models.pl>, requiring only core Perl +
+C<YAML::Tiny> + C<curl>) can find SaveTheModels CLI v1 at
+L<https://github.com/chrisarg/SaveTheModels>.
+
+=head2 Migrating from SaveTheModels CLI v1
+
+    v1: ./setup_ai.pl --list                       ->  stm list
+    v1: ./setup_ai.pl --dry-run-size               ->  stm size
+    v1: ./setup_ai.pl --skip-build --skip-python   ->  stm pull --skip-build --skip-python
+    v1: ./setup_ai.pl --skip-python --skip-models  ->  stm build --skip-python
+    v1: ./setup_ai.pl --verify-only                ->  stm verify
+    v1: ./scan_hf_models.pl --author Qwen          ->  stm scan --source huggingface --author Qwen
+    v1: ./scan_hf_models.pl --check-updates        ->  stm check-updates
+    v1: ~/local-ai/run_model.pl <id>               ->  stm run <id>  (or: stm export-launcher)
+
+=head1 GLOBAL OPTIONS
+
+Global options may be supplied either before or after any subcommand:
+
+=over 4
+
+=item C<-c>, C<--config FILE>
+
+Path to C<ai_config.yaml> (default: C<ai_config.yaml>).
+
+=item C<--dir PATH>
+
+Base installation directory for compiled engines, Python C<venv>,
+C<archives/>, C<.installed_catalog.json>, and C<run_model.pl> (default:
+C<~/local-ai> on POSIX, C<%USERPROFILE%\local-ai> on Windows).
+
+=item C<--models-dir PATH>
+
+Directory where downloaded model weights and C<.verified_hashes.json> are
+stored (default: C<< <--dir>/models >>). Keep C<--dir> on fast NVMe while
+pointing C<--models-dir> to high-capacity RAID/NAS/HDD storage.
+
+=item C<--timeout SEC>
+
+Network stall/request timeout in seconds (default: C<120>).
+
+=item C<--quiet>
+
+Suppress non-essential progress and informational output.
+
+=item C<-h>, C<--help>, C<--man>
+
+Display short usage, full option help, or manual page for C<stm> or any
+subcommand.
+
+=back
+
+=head1 SUBCOMMANDS
+
+=head2 C<stm doctor>
+
+Inspect Perl runtime, recommended CPAN speedups (C<Term::ReadKey>,
+C<Cpanel::JSON::XS>), optional C<Alien::*> providers, host build/download tools
+(resolved via C<< explicit -> PATH -> Alien::* >>), GPU SDKs (CUDA, Vulkan,
+ROCm, Metal), and OS-specific package installation hints.
+
+=over 4
+
+=item * C<--json> — Emit diagnostics as formatted JSON.
+
+=back
+
+=head2 C<stm init>
+
+Generate a v2 C<ai_config.yaml> from one of the 10 bundled hardware profiles.
+
+=over 4
+
+=item * C<--list-profiles> — Print available profile names and exit (C<pascal-12gb>, C<volta-12gb>, C<turing-16gb>, C<ampere-24gb>, C<ada-24gb>, C<blackwell-32gb>, C<apple-silicon>, C<vulkan>, C<rocm>, C<cpu-only>).
+
+=item * C<--profile NAME> — Hardware profile to render (default: C<cpu-only>).
+
+=item * C<--catalog NAME> — Bundled starter model catalog (default: C<default>).
+
+=item * C<-o>, C<--out FILE> — Output YAML path (default: C<--config> path).
+
+=item * C<--dry-run> — Print generated YAML to C<STDOUT> without writing to disk.
+
+=back
+
+=head2 C<stm list>
+
+List configured models from C<ai_config.yaml> or locally installed models.
+
+=over 4
+
+=item * C<--tiers LIST> — Comma-separated tiers to list (default: C<all>).
+
+=item * C<--models LIST> — Comma-separated model IDs to list (overrides C<--tiers>).
+
+=item * C<--installed> — List installed entries from C<< <--dir>/.installed_catalog.json >>.
+
+=back
+
+=head2 C<stm size>
+
+Query exact remote file counts and byte totals without downloading weights.
+
+=over 4
+
+=item * C<--tiers LIST> — Comma-separated tiers to measure (default: C<all>).
+
+=item * C<--models LIST> — Comma-separated model IDs to measure (overrides C<--tiers>).
+
+=back
+
+=head2 C<stm build>
+
+Compile or install configured inference engines and Python virtual environments.
+
+=over 4
+
+=item * C<--engines LIST> — Comma-separated engine IDs to build (default: all configured).
+
+=item * C<--skip-build> — Skip native engines (C<cmake>, C<cargo>, C<make>, C<release_binary>, C<alien>, C<system_tool>).
+
+=item * C<--skip-python> — Skip C<python_venv> provisioning.
+
+=item * C<--jobs N> — Parallel compiler threads (default: auto-detected CPU cores, fallback C<4>).
+
+=item * C<--resume> — Skip engines already stamped C<.build_ok> / C<.venv_ok>.
+
+=item * C<--archive> — Archive engine git source tarballs or release binaries into C<< <--dir>/archives/ >> with SHA256 digests in C<engines_manifest.json>.
+
+=item * C<--fail-fast> — Abort immediately on the first failed engine.
+
+=back
+
+=head2 C<stm pull>
+
+Provision engines (non-fatal by default) and download + SHA256-verify model
+weights across a parallel resumable worker pool.
+
+=over 4
+
+=item * C<--tiers LIST> — Comma-separated model tiers to pull (default: C<all>).
+
+=item * C<--models LIST> — Comma-separated specific model IDs to pull (overrides C<--tiers>).
+
+=item * C<--parallel N> — Concurrent download workers (default: C<1>; clamped C<< <= 32 >> on Windows).
+
+=item * C<--jobs N> — Parallel compiler threads for engine builds.
+
+=item * C<--skip-build> — Skip Stage 1 native engine builds.
+
+=item * C<--skip-python> — Skip Stage 2 Python C<venv> setup (combine C<--skip-build --skip-python> for a clean exit-C<0> weights-only archival pull).
+
+=item * C<--skip-models> — Skip Stage 3 weight downloads.
+
+=item * C<--resume> — Skip built engines/venvs, resume C<.part> files, and fast-skip verified files via C<.verified_hashes.json>.
+
+=item * C<--verify> / C<--no-verify> — Enable/disable SHA256 verification during download (default: on).
+
+=item * C<--progress> / C<--no-progress> — Enable/disable live ANSI multi-worker progress dashboard (default: auto on ANSI TTYs).
+
+=item * C<--retries N> — Max inline exponential-backoff retries per file (default: C<5>).
+
+=item * C<--retry-passes N> — End-of-batch cooldown retry passes at max 2 workers (default: C<2>; C<0> disables).
+
+=item * C<--retry-wait SEC> — Cooldown wait in seconds before each retry pass (default: C<30>).
+
+=item * C<--archive-engines> — Archive engine source/release tarballs during Stage 1.
+
+=item * C<--fail-fast> — Abort immediately on first engine, resolution, or file failure.
+
+=back
+
+=head2 C<stm verify>
+
+Perform a deep uncached on-disk SHA256 integrity audit (bypassing
+C<.verified_hashes.json>) online or air-gapped offline.
+
+=over 4
+
+=item * C<--offline> — Audit C<--models-dir> offline against a local manifest JSON.
+
+=item * C<--manifest FILE> — Local manifest path for C<--offline> (default: C<< <--models-dir>/manifest.json >>).
+
+=item * C<--public-key KEY> — Optional Ed25519 public key (file/PEM/base64/hex) to verify C<< <manifest>.sig >>.
+
+=item * C<--source LIST> — Comma-separated online verification sources (e.g., C<huggingface,theaidb>).
+
+=item * C<--tiers LIST> / C<--models LIST> — Filter models audited in online mode.
+
+=back
+
+=head2 C<stm manifest>
+
+Manage offline JSON manifests and L<CryptX> Ed25519 signatures. Actions:
+
+=over 4
+
+=item * C<stm manifest export [-o|--out FILE] [--sign-key KEY.pem]> — Export SHA256 manifest for C<--models-dir> (and detached C<.sig> when C<--sign-key> is supplied).
+
+=item * C<stm manifest verify [--manifest FILE] [--public-key PUB.pem]> — Verify optional Ed25519 signature and run offline SHA256 audit.
+
+=item * C<stm manifest keygen [--key-prefix PREFIX]> — Generate C<< <prefix>.key.pem >> (mode C<0600>) and C<< <prefix>.pub.pem >> (default prefix: C<stm-ed25519>).
+
+=back
+
+=head2 C<stm scan>
+
+Discover permissively licensed models not yet in C<ai_config.yaml> from Hugging
+Face or C<theaidb.org>. Default allowlist: C<mit>, C<apache-2.0>,
+C<bsd-2-clause>, C<bsd-3-clause>, C<isc>, C<cc0-1.0>, C<cc-by-4.0>, C<bsl-1.0>,
+C<zlib>, C<unlicense>, C<wtfpl>, C<cdla-permissive-1.0>,
+C<cdla-permissive-2.0>.
+
+=over 4
+
+=item * C<--source NAME> — C<huggingface> (C<hf>, default) or C<theaidb>.
+
+=item * C<--author ORG>, C<--search TERM>, C<--filter TAG> — Repeatable query filters.
+
+=item * C<--trending> — Query trending models (supported by C<--source theaidb>).
+
+=item * C<--limit N> (default C<50>), C<--sort FIELD> (C<lastModified>|C<downloads>|C<likes>|C<createdAt>).
+
+=item * C<--match REGEX>, C<--exclude REGEX>, C<--include-gated>.
+
+=item * C<--permissive-only> / C<--no-permissive-only> (default: on), C<--allow-any-license>, C<--licenses LIST>, C<--add-license ID> (repeatable), C<--api-license-filter>.
+
+=item * C<--inspect-files> — Inspect remote file trees for accurate GGUF detection and byte sizes.
+
+=item * C<--tier NAME> (default C<sweetspot>), C<--kind KIND> (C<auto>|C<hf_gguf>|C<hf_snapshot>).
+
+=item * C<--dry-run>, C<--out FILE>, C<--append> (comment-preserving append to C<--config>).
+
+=back
+
+=head2 C<stm check-updates>
+
+Fast presence and byte-size diff between configured remote repositories and
+local files under C<--models-dir> (accepts C<--tiers> and C<--models>).
+
+=head2 C<stm run>
+
+Launch an installed model without shell execution:
+C<stm run E<lt>model_idE<gt> [options] [extra engine args...]>.
+
+=over 4
+
+=item * C<--quant PATTERN> — Case-insensitive GGUF quantization substring override (e.g., C<Q8_0>).
+
+=item * C<--host ADDR> — Server bind address (default: C<$ENV{HOST}> or C<127.0.0.1>).
+
+=item * C<--port N> — Server port C<1>–C<65535> (default: C<$ENV{PORT}> or C<8080>).
+
+=item * C<--cli> / C<--server> — Select CLI vs. server binary variant where applicable.
+
+=item * C<--dry-run> — Print resolved command vector without executing.
+
+=back
+
+=head2 C<stm export-launcher>
+
+Generate a standalone zero-dependency C<run_model.pl> script (accepts
+C<-o|--out FILE>, defaulting to C<< <--dir>/run_model.pl >>).
+
+=head2 C<stm remove> (Alias: C<stm rm>)
+
+Two-phase safe planner and executor for removing models, quantizations, partial
+downloads, orphan directories, or engines (never offers a bare C<--all> flag).
+
+=over 4
+
+=item * C<--models LIST>, C<--tiers LIST> (explicit tier names only; C<all> rejected).
+
+=item * C<--quant PATTERN>, C<--keep-default-quant> — Prune GGUF quantizations while protecting sharded default groups, C<mmproj>, and C<sd_flux> auxiliary weights, repairing C<.installed_catalog.json>.
+
+=item * C<--parts> — Remove incomplete C<*.part> staging files (global or scoped to C<--models>/C<--tiers>).
+
+=item * C<--orphans> — Remove subdirectories in C<--models-dir> absent from C<ai_config.yaml>.
+
+=item * C<--engines LIST> — Remove compiled engines or Python venvs (preserves C<< <--dir>/archives/ >> unless C<--include-archives> is passed; refuses C<alien>/C<system_tool> deletion with uninstall hints).
+
+=item * C<--build-only> — Remove only C<build/> or C<target/> (or C<.build_ok> for Make), keeping cloned source.
+
+=item * C<--include-archives> — Also delete cached tarballs in C<< <--dir>/archives/ >> and prune C<engines_manifest.json>.
+
+=item * C<--from-config> — Also excise removed whole models/engines from C<ai_config.yaml> preserving comments and line endings.
+
+=item * C<--dry-run> — Preview exact paths and bytes without deleting anything.
+
+=item * C<-y>, C<--yes> — Skip interactive C<[y/N]> prompt (required on non-TTY stdin/stdout).
+
+=back
+
+=head1 ENVIRONMENT VARIABLES
+
+=over 4
+
+=item C<HF_TOKEN>
+
+Optional Hugging Face Bearer token, scoped strictly to C<https://huggingface.co>
+via mode-C<0600> temporary C<curl -K> files and stripped across cross-domain
+redirects.
+
+=item C<HOST>, C<PORT>
+
+Default server bind address (C<127.0.0.1>) and port (C<8080>) for C<stm run>
+and exported C<run_model.pl>.
+
+=item C<CUDA_VISIBLE_DEVICES>, C<GGML_VK_VISIBLE_DEVICES>, C<HIP_VISIBLE_DEVICES>
+
+Standard GPU selection variables honored by CUDA, Vulkan, and ROCm engines.
+
+=back
+
+=head1 EXIT STATUS
+
+=over 4
+
+=item * C<0> — Success (or clean idempotent no-op / user-declined C<[y/N]> prompt).
+
+=item * C<1> — Audit mismatch, download failure, or non-fatal environment stage failure during C<stm pull>.
+
+=item * C<2> — Invalid CLI usage (e.g., missing C<model_id> or non-TTY C<stm rm> without C<--yes>).
+
+=item * C<130> / C<143> — Cleanly interrupted by C<SIGINT> / C<SIGTERM>.
+
+=back
+
+=head1 FILES
+
+=over 4
+
+=item * C<ai_config.yaml> — Engine and model catalog (locked via C<ai_config.yaml.lock> during C<--append> / C<--from-config>).
+
+=item * C<< <--dir>/.installed_catalog.json >> — Installed model registry (locked via C<< <--dir>/.stm.base.lock >>).
+
+=item * C<< <--dir>/archives/engines_manifest.json >> — Offline engine source/release tarball SHA256 ledger.
+
+=item * C<< <--dir>/run_model.pl >> — Optional standalone launcher generated by C<stm export-launcher>.
+
+=item * C<< <--models-dir>/.verified_hashes.json >> — Stat-fingerprint SHA256 fast-resume cache (locked via C<< <--models-dir>/.stm.lock >>).
+
+=item * C<< <--models-dir>/manifest.json >> (and C<.sig>) — Exported air-gapped verification manifest.
+
+=back
+
+=head1 SEE ALSO
+
+L<AI::SaveTheModels>, SaveTheModels CLI v1
+(L<https://github.com/chrisarg/SaveTheModels>), and L<https://theaidb.org>.
 
 =head1 AUTHOR
 

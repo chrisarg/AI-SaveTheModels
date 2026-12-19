@@ -11,3 +11,7 @@ Revision history for AI-SaveTheModels
       orphan directories, and engines/venvs with PID-reentrant 3-lock hierarchy,
       incremental non-blocking SHA256 pool verification, and comment-preserving
       `--from-config` YAML excision.
+    - Expanded README.md and CPAN POD (`AI::SaveTheModels` and `bin/stm`) with
+      SaveTheModels CLI v1 lineage and migration guide, two-tier cross-OS
+      prerequisites, VRAM/engine tuning tables, complete parameter references
+      for all 13 `stm` subcommands, and POSIX/PowerShell workflows.
