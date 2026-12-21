@@ -6,13 +6,13 @@ use v5.36;
 # VERSION
 
 use Moo;
-use Digest::SHA ();
+use Digest::SHA    ();
 use File::Basename qw(basename);
-use File::Path qw(remove_tree);
+use File::Path     qw(remove_tree);
 use File::Spec;
-use POSIX qw(isfinite);
-use Scalar::Util qw(looks_like_number);
-use Time::HiRes qw(sleep time);
+use POSIX           qw(isfinite);
+use Scalar::Util    qw(looks_like_number);
+use Time::HiRes     qw(sleep time);
 use Types::Standard qw(Bool ConsumerOf InstanceOf Int Maybe Str);
 
 use AI::SaveTheModels::Downloader::Curl;
@@ -44,13 +44,13 @@ has models_dir => (
 has parallel => (
     is      => 'ro',
     isa     => Int,
-    default => sub { 1 },
+    default => sub {1},
     # Security invariant (SEC-16): Guard numeric coercions against NaN/Inf/refs.
-    coerce  => sub {
+    coerce => sub {
         return 1 unless defined $_[0];
         return $_[0] if ref( $_[0] ) || !looks_like_number( $_[0] ) || !isfinite( $_[0] );
         my $v = int( $_[0] );
-        $v = 1 if $v < 1;
+        $v = 1                if $v < 1;
         $v = $WIN_MAX_WORKERS if is_win() && $v > $WIN_MAX_WORKERS;
         return $v;
     },
@@ -59,13 +59,13 @@ has parallel => (
 has verify => (
     is      => 'ro',
     isa     => Bool,
-    default => sub { 1 },
+    default => sub {1},
 );
 
 has retries => (
     is      => 'ro',
     isa     => Int,
-    default => sub { 5 },
+    default => sub {5},
     coerce  => sub {
         return 5 unless defined $_[0];
         return $_[0] if ref( $_[0] ) || !looks_like_number( $_[0] ) || !isfinite( $_[0] );
@@ -77,7 +77,7 @@ has retries => (
 has retry_passes => (
     is      => 'ro',
     isa     => Int,
-    default => sub { 2 },
+    default => sub {2},
     coerce  => sub {
         return 2 unless defined $_[0];
         return $_[0] if ref( $_[0] ) || !looks_like_number( $_[0] ) || !isfinite( $_[0] );
@@ -89,7 +89,7 @@ has retry_passes => (
 has retry_wait => (
     is      => 'ro',
     isa     => FiniteNonNegNum,
-    default => sub { 30 },
+    default => sub {30},
     coerce  => sub {
         return 30 unless defined $_[0];
         return $_[0] if ref( $_[0] ) || !looks_like_number( $_[0] ) || !isfinite( $_[0] );
@@ -100,13 +100,13 @@ has retry_wait => (
 has backoff_base => (
     is      => 'ro',
     isa     => FiniteNonNegNum,
-    default => sub { 5 },
+    default => sub {5},
 );
 
 has timeout => (
     is      => 'ro',
     isa     => Int,
-    default => sub { 120 },
+    default => sub {120},
     coerce  => sub {
         return 120 unless defined $_[0];
         return $_[0] if ref( $_[0] ) || !looks_like_number( $_[0] ) || !isfinite( $_[0] );
@@ -118,19 +118,19 @@ has timeout => (
 has fail_fast => (
     is      => 'ro',
     isa     => Bool,
-    default => sub { 0 },
+    default => sub {0},
 );
 
 has progress_enabled => (
     is      => 'ro',
     isa     => Maybe [Bool],
-    default => sub { undef },
+    default => sub {undef},
 );
 
 has quiet => (
     is      => 'ro',
     isa     => Bool,
-    default => sub { 0 },
+    default => sub {0},
 );
 
 has downloader => (
@@ -154,14 +154,32 @@ has worker => (
 has _cfg_dir => (
     is      => 'rw',
     isa     => Maybe [Str],
-    default => sub { undef },
+    default => sub {undef},
 );
 
+=for concurrency
+`Transfer::Pool` coordinates up to `parallel` concurrent downloads (capped at
+32 on Win32 because `Proc::Background` / Win32 process handle waits degrade
+above that limit) inside a PID-reentrant `.stm.lock`. Rather than spawning
+separate threads or blocking the event loop while hashing multi-gigabyte
+weights, finished `.part` files transition into a `VERIFY` state and hash
+incrementally at 8 MiB per poll tick (`$VERIFY_CHUNK_BYTES`) via `sysread` on
+an `O_NOFOLLOW` descriptor, always closing the handle before rename/unlink on
+Windows. Private `curl` config temp directories (`_cfg_dir`) are created lazily
+only after probing `curl` availability, cleaned on empty queues/completion,
+and torn down safely inside `DESTROY` with localized error globals. Signal
+handlers (`INT`, `TERM`, `HUP`, `BREAK`) localize `$!` and `$^E` and flip a
+shared `$stop_sig` flag for cooperative process termination and ledger flush.
+
+=cut
+
+# Lazy builder instantiating the per-directory verification ledger.
 sub _build_ledger ($self) {
     my $path = File::Spec->catfile( $self->models_dir, '.verified_hashes.json' );
     return AI::SaveTheModels::Integrity::Ledger->new( ledger_path => $path );
 }
 
+# Lazy builder instantiating the per-item transfer state-machine worker.
 sub _build_worker ($self) {
     return AI::SaveTheModels::Transfer::Worker->new(
         verify       => $self->verify,
@@ -170,6 +188,12 @@ sub _build_worker ($self) {
     );
 }
 
+#-----------------------------------------------------------------------------
+# Purpose : Remove the lazy private curl config temp directory if present.
+# Args    : $self - AI::SaveTheModels::Transfer::Pool instance.
+# Returns : Undef (clears _cfg_dir attribute).
+# Throws  : None (only removes non-symlink directories with safe => 1).
+#-----------------------------------------------------------------------------
 sub _cleanup_cfg_dir ($self) {
     my $dir = $self->_cfg_dir;
     return unless defined $dir && length $dir;
@@ -180,6 +204,12 @@ sub _cleanup_cfg_dir ($self) {
     return;
 }
 
+#-----------------------------------------------------------------------------
+# Purpose : Ensure any lazily allocated private temp directory is cleaned up.
+# Args    : $self - AI::SaveTheModels::Transfer::Pool instance.
+# Returns : Undef.
+# Throws  : None (traps cleanup errors and preserves $!, $?, $@, $^E).
+#-----------------------------------------------------------------------------
 sub DESTROY ($self) {
     # Security invariant (SEC-17): Preserve error globals during destructor cleanup of _cfg_dir.
     local ( $!, $?, $@, $^E );
@@ -187,6 +217,12 @@ sub DESTROY ($self) {
     return;
 }
 
+#-----------------------------------------------------------------------------
+# Purpose : Select curl downloader (with private cfg_dir) or HTTPTiny fallback.
+# Args    : $self - AI::SaveTheModels::Transfer::Pool instance.
+# Returns : Object consuming AI::SaveTheModels::Role::Downloader.
+# Throws  : Propagates temp directory creation errors if curl is available.
+#-----------------------------------------------------------------------------
 sub _build_downloader ($self) {
     # Security invariant (SEC-17): Check curl availability before creating a private temp dir
     # so fallback to HTTPTiny never leaks /tmp/stm-curl-* directories.
@@ -202,11 +238,19 @@ sub _build_downloader ($self) {
     return AI::SaveTheModels::Downloader::HTTPTiny->new;
 }
 
+#-----------------------------------------------------------------------------
+# Purpose : Coerce raw queue entries into QueueItem objects, deduplicate
+#           identical jobs, and reject exact or case-folded collisions.
+# Args    : $self      - AI::SaveTheModels::Transfer::Pool instance.
+#           $raw_items - ArrayRef of QueueItem objects or constructor HashRefs.
+# Returns : ArrayRef of unique AI::SaveTheModels::Transfer::QueueItem objects.
+# Throws  : Dies on conflicting exact or case-folded destination collisions.
+#-----------------------------------------------------------------------------
 sub _normalize_queue ( $self, $raw_items ) {
     my ( %seen_exact, %seen_folded, @queue );
     for my $raw (@$raw_items) {
-        my $item =
-          ref($raw) eq 'HASH'
+        my $item
+          = ref($raw) eq 'HASH'
           ? AI::SaveTheModels::Transfer::QueueItem->new(%$raw)
           : $raw;
 
@@ -237,6 +281,12 @@ sub _normalize_queue ( $self, $raw_items ) {
     return \@queue;
 }
 
+#-----------------------------------------------------------------------------
+# Purpose : Tear down all active worker slots, closing handles and processes.
+# Args    : $active_ref - HashRef mapping slot numbers to active worker state.
+# Returns : Undef (empties %$active_ref).
+# Throws  : None (traps Proc::Background::die exceptions).
+#-----------------------------------------------------------------------------
 sub _terminate_active ($active_ref) {
     for my $slot ( keys %$active_ref ) {
         my $w = delete $active_ref->{$slot};
@@ -251,6 +301,16 @@ sub _terminate_active ($active_ref) {
     return;
 }
 
+#-----------------------------------------------------------------------------
+# Purpose : Advance non-blocking SHA256 verification by one 8 MiB chunk and
+#           promote the .part file atomically once verified at EOF.
+# Args    : $self   - AI::SaveTheModels::Transfer::Pool instance.
+#           $w      - Active worker state HashRef (verify_fh, sha, job, ...).
+#           $ledger - Optional Integrity::Ledger to record verified digest.
+# Returns : HashRef with done => 0 (hashed => bytes) while streaming, or
+#           done => 1 with ok, verified/corrupt, size, or error at completion.
+# Throws  : Dies via assert_not_symlink if part/dest became a symlink.
+#-----------------------------------------------------------------------------
 sub _step_incremental_verify ( $self, $w, $ledger ) {
     my $vfh = $w->{verify_fh};
     my $n   = sysread( $vfh, my $buf, $VERIFY_CHUNK_BYTES );
@@ -261,7 +321,7 @@ sub _step_incremental_verify ( $self, $w, $ledger ) {
         return { done => 0, hashed => $w->{hashed_bytes} };
     }
 
-    # EOF or read error: ALWAYS close handle first (required on Windows before rename/unlink)
+    # DEFENSIVE: Always close verify_fh before rename/unlink (Win32 sharing lock).
     my $read_err = !defined($n) ? "$!" : '';
     close( delete $w->{verify_fh} );
 
@@ -270,14 +330,20 @@ sub _step_incremental_verify ( $self, $w, $ledger ) {
     my $dest = $item->dest;
 
     if ( length $read_err ) {
-        return { done => 1, ok => 0, corrupt => 0, error => "read error during SHA256 verify: $read_err" };
+        return {
+            done    => 1,
+            ok      => 0,
+            corrupt => 0,
+            error   => "read error during SHA256 verify: $read_err"
+        };
     }
     if ( $w->{hashed_bytes} != $w->{total_size} ) {
         return {
             done    => 1,
             ok      => 0,
             corrupt => 1,
-            error   => "size changed during SHA256 verify (hashed=$w->{hashed_bytes} expected=$w->{total_size})",
+            error   =>
+              "size changed during SHA256 verify (hashed=$w->{hashed_bytes} expected=$w->{total_size})",
         };
     }
 
@@ -307,11 +373,24 @@ sub _step_incremental_verify ( $self, $w, $ledger ) {
     };
 }
 
+#-----------------------------------------------------------------------------
+# Purpose : Drive concurrent Proc::Background downloads and incremental SHA256
+#           verification across up to max_workers slots.
+# Args    : $self         - AI::SaveTheModels::Transfer::Pool instance.
+#           $queue        - ArrayRef of QueueItem objects.
+#           $max_workers  - Maximum concurrent worker slots.
+#           $label        - Progress dashboard batch label.
+#           $stop_sig_ref - ScalarRef populated by %SIG handlers to cancel.
+# Returns : Two-element list ($succeeded_ref, $failed_ref).
+# Throws  : Re-throws unexpected exceptions after terminating active workers,
+#           clearing the dashboard, and flushing the ledger.
+#-----------------------------------------------------------------------------
 sub _run_batch_async ( $self, $queue, $max_workers, $label, $stop_sig_ref ) {
     my $dl     = $self->downloader;
     my $ledger = $self->ledger;
     my $worker = $self->worker;
 
+    # Phase 1: Pre-check existing files and build pending job queue.
     my $total_bytes = 0;
     $total_bytes += ( $_->size // 0 ) for @$queue;
 
@@ -336,27 +415,26 @@ sub _run_batch_async ( $self, $queue, $max_workers, $label, $stop_sig_ref ) {
             $ui->log_event(
                 sprintf(
                     '==> [SKIP %s] %s/%s (%s)',
-                    $chk->{reason},
-                    $item->model_id,
-                    basename( $item->dest ),
-                    $ui->fmt_size( $chk->{size} // 0 )
+                    $chk->{reason},          $item->model_id,
+                    basename( $item->dest ), $ui->fmt_size( $chk->{size} // 0 )
                 )
             );
             push @succeeded, { item => $item, skipped => $chk->{reason}, size => $chk->{size} };
             next;
         }
         my $had_part = ( ( file_size_nosymlink( $item->part_path ) // 0 ) > 0 ) ? 1 : 0;
-        push @pending, {
-            item        => $item,
+        push @pending,
+          { item        => $item,
             round       => 1,
             max_rounds  => $had_part ? 2 : 1,
             attempt     => 1,
             next_try_at => 0,
             last_error  => '',
-        };
+          };
     }
 
-    my @free_slots  = ( 1 .. $max_workers );
+    # Phase 2: Event loop spawning workers, reaping exits, and stepping SHA256.
+    my @free_slots = ( 1 .. $max_workers );
     my %active;
     my $last_render = 0;
 
@@ -373,7 +451,11 @@ sub _run_batch_async ( $self, $queue, $max_workers, $label, $stop_sig_ref ) {
 
             # Spawn ready pending items into free worker slots
             my @still_waiting;
-            while ( @pending && @free_slots && !( $self->fail_fast && @failed ) && !length($$stop_sig_ref) ) {
+            while (@pending
+                && @free_slots
+                && !( $self->fail_fast && @failed )
+                && !length($$stop_sig_ref) )
+            {
                 my $job = shift @pending;
                 if ( $job->{next_try_at} > $now ) {
                     push @still_waiting, $job;
@@ -439,11 +521,12 @@ sub _run_batch_async ( $self, $queue, $max_workers, $label, $stop_sig_ref ) {
                     ( delete $w->{cleanup} )->() if $w->{cleanup};
                     delete $w->{proc};
 
-                    my $cls = $dl->can('classify_exit')
+                    my $cls
+                      = $dl->can('classify_exit')
                       ? $dl->classify_exit($wait_status)
                       : {
                         ok          => ( $wait_status == 0 ? 1 : 0 ),
-                        exit_code   => ( $wait_status >> 8 ),
+                        exit_code   => ( $wait_status >> 8 ),             # POSIX exit code
                         reset_range => 0,
                         error       => 'exit ' . ( $wait_status >> 8 ),
                       };
@@ -468,14 +551,17 @@ sub _run_batch_async ( $self, $queue, $max_workers, $label, $stop_sig_ref ) {
                         $ui->done_files( $ui->done_files + 1 );
                         $ui->fail_count( $ui->fail_count + 1 );
                         $ui->log_event(
-                            sprintf( '!!  [FAIL] %s: %s', $item->dest, sanitize_print( $job->{last_error} ) ),
+                            sprintf(
+                                '!!  [FAIL] %s: %s',
+                                $item->dest, sanitize_print( $job->{last_error} )
+                            ),
                             1
                         );
                         push @failed, { item => $item, error => $job->{last_error} };
                         next;
                     }
 
-                    # Download succeeded: validate byte length and transition to VERIFY or promote directly
+             # Download succeeded: validate byte length and transition to VERIFY or promote directly
                     assert_not_symlink( $item->dest );
                     assert_not_symlink($part);
                     my $actual_sz = file_size_nosymlink($part);
@@ -487,7 +573,8 @@ sub _run_batch_async ( $self, $queue, $max_workers, $label, $stop_sig_ref ) {
                         $ui->clear_slot($slot);
                         @free_slots = sort { $a <=> $b } ( @free_slots, $slot );
 
-                        $job->{last_error} = !defined($actual_sz)
+                        $job->{last_error}
+                          = !defined($actual_sz)
                           ? "staged part file missing '$part'"
                           : "size mismatch (got=$actual_sz expected=$exp_sz)";
                         unlink $part if -f $part;
@@ -500,13 +587,14 @@ sub _run_batch_async ( $self, $queue, $max_workers, $label, $stop_sig_ref ) {
                         }
                         $ui->done_files( $ui->done_files + 1 );
                         $ui->fail_count( $ui->fail_count + 1 );
-                        $ui->log_event( sprintf( '!!  [FAIL] %s: %s', $item->dest, $job->{last_error} ), 1 );
+                        $ui->log_event(
+                            sprintf( '!!  [FAIL] %s: %s', $item->dest, $job->{last_error} ), 1 );
                         push @failed, { item => $item, error => $job->{last_error} };
                         next;
                     }
 
                     if ( $self->verify && length( $item->sha256 ) == 64 ) {
-                        # Security invariant (SEC-11): Open .part file via O_NOFOLLOW before hashing.
+                       # Security invariant (SEC-11): Open .part file via O_NOFOLLOW before hashing.
                         my $vfh = eval { sysopen_nosymlink_ro($part) };
                         if ($vfh) {
                             $w->{state}        = 'VERIFY';
@@ -527,7 +615,9 @@ sub _run_batch_async ( $self, $queue, $max_workers, $label, $stop_sig_ref ) {
                             $job->{last_error} = "cannot open '$part' for SHA256 verify: $open_err";
                             $ui->done_files( $ui->done_files + 1 );
                             $ui->fail_count( $ui->fail_count + 1 );
-                            $ui->log_event( sprintf( '!!  [FAIL] %s: %s', $item->dest, $job->{last_error} ), 1 );
+                            $ui->log_event(
+                                sprintf( '!!  [FAIL] %s: %s', $item->dest, $job->{last_error} ),
+                                1 );
                             push @failed, { item => $item, error => $job->{last_error} };
                             next;
                         }
@@ -544,8 +634,7 @@ sub _run_batch_async ( $self, $queue, $max_workers, $label, $stop_sig_ref ) {
                             $ui->log_event(
                                 sprintf(
                                     '==> [DONE] %s/%s (%s)',
-                                    $item->model_id,
-                                    basename( $item->dest ),
+                                    $item->model_id, basename( $item->dest ),
                                     $ui->fmt_size($actual_sz)
                                 )
                             );
@@ -555,7 +644,9 @@ sub _run_batch_async ( $self, $queue, $max_workers, $label, $stop_sig_ref ) {
                             $job->{last_error} = "atomic_replace failed: $!";
                             $ui->done_files( $ui->done_files + 1 );
                             $ui->fail_count( $ui->fail_count + 1 );
-                            $ui->log_event( sprintf( '!!  [FAIL] %s: %s', $item->dest, $job->{last_error} ), 1 );
+                            $ui->log_event(
+                                sprintf( '!!  [FAIL] %s: %s', $item->dest, $job->{last_error} ),
+                                1 );
                             push @failed, { item => $item, error => $job->{last_error} };
                         }
                         next;
@@ -603,7 +694,10 @@ sub _run_batch_async ( $self, $queue, $max_workers, $label, $stop_sig_ref ) {
                     $ui->done_files( $ui->done_files + 1 );
                     $ui->fail_count( $ui->fail_count + 1 );
                     $ui->log_event(
-                        sprintf( '!!  [FAIL] %s: %s', $item->dest, sanitize_print( $job->{last_error} ) ),
+                        sprintf(
+                            '!!  [FAIL] %s: %s',
+                            $item->dest, sanitize_print( $job->{last_error} )
+                        ),
                         1
                     );
                     push @failed, { item => $item, error => $job->{last_error} };
@@ -619,7 +713,8 @@ sub _run_batch_async ( $self, $queue, $max_workers, $label, $stop_sig_ref ) {
             }
 
             last if $self->fail_fast && @failed && !%active;
-            sleep(0.05) if ( %active || @pending ) && !$reaped && !$verifying_any && !length($$stop_sig_ref);
+            sleep(0.05)
+              if ( %active || @pending ) && !$reaped && !$verifying_any && !length($$stop_sig_ref);
         }
         1;
     } or do {
@@ -630,6 +725,7 @@ sub _run_batch_async ( $self, $queue, $max_workers, $label, $stop_sig_ref ) {
         die $e;
     };
 
+    # Phase 3: Final teardown, dashboard cleanup, and ledger persistence.
     _terminate_active( \%active );
     $ui->clear_dashboard;
     $ledger->flush;
@@ -637,6 +733,16 @@ sub _run_batch_async ( $self, $queue, $max_workers, $label, $stop_sig_ref ) {
     return ( \@succeeded, \@failed );
 }
 
+#-----------------------------------------------------------------------------
+# Purpose : Execute a sequential batch using non-spawning downloaders such as
+#           Downloader::HTTPTiny via Transfer::Worker->process_item.
+# Args    : $self         - AI::SaveTheModels::Transfer::Pool instance.
+#           $queue        - ArrayRef of QueueItem objects.
+#           $label        - Progress dashboard batch label.
+#           $stop_sig_ref - ScalarRef populated by %SIG handlers to cancel.
+# Returns : Two-element list ($succeeded_ref, $failed_ref).
+# Throws  : Propagates fatal errors from Worker or Ledger.
+#-----------------------------------------------------------------------------
 sub _run_batch_sync ( $self, $queue, $label, $stop_sig_ref ) {
     my $dl     = $self->downloader;
     my $ledger = $self->ledger;
@@ -658,9 +764,7 @@ sub _run_batch_sync ( $self, $queue, $label, $stop_sig_ref ) {
         last if length $$stop_sig_ref;
         $ui->set_slot( 1, $item, 'DL' );
         my $res = $worker->process_item(
-            $item,
-            $dl,
-            $ledger,
+            $item, $dl, $ledger,
             on_chunk => sub ($bytes) {
                 $ui->update_slot( 1, $bytes, 'DL' );
             },
@@ -670,14 +774,15 @@ sub _run_batch_sync ( $self, $queue, $label, $stop_sig_ref ) {
 
         if ( $res->{ok} ) {
             $ui->done_bytes( $ui->done_bytes + ( $res->{size} // 0 ) );
-            my $tag = $res->{skipped} ? "SKIP $res->{skipped}" : ( $res->{verified} ? 'DONE+VERIFIED' : 'DONE' );
+            my $tag
+              = $res->{skipped}
+              ? "SKIP $res->{skipped}"
+              : ( $res->{verified} ? 'DONE+VERIFIED' : 'DONE' );
             $ui->log_event(
                 sprintf(
                     '==> [%s] %s/%s (%s)',
-                    $tag,
-                    $item->model_id,
-                    basename( $item->dest ),
-                    $ui->fmt_size( $res->{size} // 0 )
+                    $tag,                    $item->model_id,
+                    basename( $item->dest ), $ui->fmt_size( $res->{size} // 0 )
                 )
             );
             push @succeeded, $res;
@@ -685,9 +790,7 @@ sub _run_batch_sync ( $self, $queue, $label, $stop_sig_ref ) {
         else {
             $ui->fail_count( $ui->fail_count + 1 );
             $ui->log_event(
-                sprintf( '!!  [FAIL] %s: %s', $item->dest, sanitize_print( $res->{error} ) ),
-                1
-            );
+                sprintf( '!!  [FAIL] %s: %s', $item->dest, sanitize_print( $res->{error} ) ), 1 );
             push @failed, { item => $item, error => $res->{error} };
             last if $self->fail_fast;
         }
@@ -699,7 +802,18 @@ sub _run_batch_sync ( $self, $queue, $label, $stop_sig_ref ) {
     return ( \@succeeded, \@failed );
 }
 
+#-----------------------------------------------------------------------------
+# Purpose : Normalize the transfer queue, acquire .stm.lock, run the initial
+#           batch plus cooldown retry passes, and clean up temp resources.
+# Args    : $self      - AI::SaveTheModels::Transfer::Pool instance.
+#           $raw_items - ArrayRef of QueueItem objects or HashRefs.
+# Returns : HashRef summary with ok, succeeded, failed, interrupted, optional
+#           signal, and exit_code (0 ok, 1 failure, 130 INT, 143 TERM/HUP).
+# Throws  : Dies on queue destination collisions, lock errors, or unhandled
+#           exceptions (after flushing ledger and cleaning _cfg_dir).
+#-----------------------------------------------------------------------------
 sub run ( $self, $raw_items ) {
+    # Phase 1: Normalize queue and short-circuit cleanly when empty.
     my $queue = $self->_normalize_queue($raw_items);
     if ( !@$queue ) {
         $self->_cleanup_cfg_dir;
@@ -714,6 +828,7 @@ sub run ( $self, $raw_items ) {
 
     my $lock_path = File::Spec->catfile( $self->models_dir, '.stm.lock' );
 
+    # Phase 2: Execute under PID-reentrant lock with localized signal handlers.
     return with_locks(
         [$lock_path],
         sub {
@@ -725,21 +840,23 @@ sub run ( $self, $raw_items ) {
             local $SIG{INT}   = sub { local ( $!, $^E ); $stop_sig ||= 'INT'; };
             local $SIG{TERM}  = sub { local ( $!, $^E ); $stop_sig ||= 'TERM'; };
             local $SIG{HUP}   = sub { local ( $!, $^E ); $stop_sig ||= 'HUP'; };
-            local $SIG{BREAK} = sub { local ( $!, $^E ); $stop_sig ||= 'BREAK'; } if exists $SIG{BREAK};
+            local $SIG{BREAK} = sub { local ( $!, $^E ); $stop_sig ||= 'BREAK'; }
+              if exists $SIG{BREAK};
 
             my ( $all_ok, $cur_failed ) = ( [], [] );
             my $use_async = $self->downloader->can('spawn_download') ? 1 : 0;
 
+            # Phase 3: Run primary batch and optional cooldown retry passes.
             eval {
-                my ( $ok1, $fail1 ) =
-                  $use_async
+                my ( $ok1, $fail1 )
+                  = $use_async
                   ? $self->_run_batch_async( $queue, $self->parallel, 'Overall', \$stop_sig )
                   : $self->_run_batch_sync( $queue, 'Overall', \$stop_sig );
 
                 push @$all_ok, @$ok1;
                 $cur_failed = $fail1;
 
-                if (  !$self->fail_fast
+                if (   !$self->fail_fast
                     && !length($stop_sig)
                     && $self->retry_passes > 0
                     && @$cur_failed )
@@ -755,15 +872,13 @@ sub run ( $self, $raw_items ) {
                         last if length $stop_sig;
 
                         my @retry_items = map { $_->{item} } @$cur_failed;
-                        my $rw = $self->parallel > 2 ? 2 : $self->parallel;
-                        my ( $ok_r, $fail_r ) =
-                          $use_async
-                          ? $self->_run_batch_async(
-                            \@retry_items, $rw, "Retry $pass/" . $self->retry_passes, \$stop_sig
-                          )
-                          : $self->_run_batch_sync(
-                            \@retry_items, "Retry $pass/" . $self->retry_passes, \$stop_sig
-                          );
+                        my $rw          = $self->parallel > 2 ? 2 : $self->parallel;
+                        my ( $ok_r, $fail_r )
+                          = $use_async
+                          ? $self->_run_batch_async( \@retry_items, $rw,
+                            "Retry $pass/" . $self->retry_passes, \$stop_sig )
+                          : $self->_run_batch_sync( \@retry_items,
+                            "Retry $pass/" . $self->retry_passes, \$stop_sig );
 
                         push @$all_ok, @$ok_r;
                         $cur_failed = $fail_r;
@@ -799,26 +914,263 @@ sub run ( $self, $raw_items ) {
     );
 }
 
+1;
+
+__END__
+
+=encoding UTF-8
+
 =head1 NAME
 
 AI::SaveTheModels::Transfer::Pool - Cross-platform Proc::Background parallel download supervisor
 
+=head1 VERSION
+
+This documentation refers to C<AI::SaveTheModels::Transfer::Pool>
+distributed as part of L<AI::SaveTheModels>.
+
+=head1 SYNOPSIS
+
+    use AI::SaveTheModels::Transfer::Pool;
+
+    my $pool = AI::SaveTheModels::Transfer::Pool->new(
+        models_dir => '/var/lib/models',
+        parallel   => 4,
+        verify     => 1,
+    );
+
+    my $summary = $pool->run(\@queue_items);
+    exit $summary->{exit_code} unless $summary->{ok};
+
 =head1 DESCRIPTION
 
-Supervises concurrent resumable file downloads across POSIX and Windows using
-L<Proc::Background> and incremental non-blocking SHA256 verification, enforcing
-PID-reentrant C<.stm.lock> locking, queue deduplication, periodic
-C<.verified_hashes.json> flushing, signal-safe teardown, and automatic
-end-of-batch cooldown retry passes.
+C<AI::SaveTheModels::Transfer::Pool> supervises concurrent resumable file
+downloads across POSIX and Windows using L<Proc::Background> (when supported
+by the selected downloader) or sequential fallback via
+L<AI::SaveTheModels::Downloader::HTTPTiny>.
+
+Key guarantees include:
+
+=over 4
+
+=item *
+
+B<Locking & Ledger Safety> — Acquires a PID-reentrant C<.stm.lock> file in
+C<models_dir>, reloads C<.verified_hashes.json> inside the lock, flushes
+periodically (every 30 seconds), and flushes on exit or signal cancellation.
+
+=item *
+
+B<Collision Detection> — Normalizes queue entries and rejects exact or
+case-folded destination collisions with conflicting URLs or digests (protecting
+Windows and macOS filesystems).
+
+=item *
+
+B<Non-Blocking Incremental Verification> — Streams finished C<.part> files
+through SHA256 at 8 MiB per event-loop tick using an C<O_NOFOLLOW> descriptor
+before atomically promoting the file into place.
+
+=item *
+
+B<Signal-Safe Teardown & Temp Hygiene> — Probes C<curl> before creating a
+private temp directory (C<_cfg_dir>), cleans it on early exit and in
+C<DESTROY>, and localizes C<$!> and C<$^E> in C<%SIG> handlers.
+
+=back
+
+=head1 ATTRIBUTES
+
+=over 4
+
+=item C<models_dir>
+
+Required read-only root directory storing downloaded weights, C<.stm.lock>,
+and C<.verified_hashes.json>.
+
+=item C<parallel>
+
+Maximum concurrent worker slots (default C<1>, minimum C<1>, capped at C<32>
+on Win32). Non-finite values are rejected by the type constraint.
+
+=item C<verify>
+
+Boolean enabling SHA256 verification and ledger caching (default C<1>).
+
+=item C<retries>
+
+Per-file retry attempts within a batch (default C<5>, minimum C<1>).
+
+=item C<retry_passes>
+
+End-of-batch cooldown retry passes for failed files (default C<2>, minimum
+C<0>). Retry passes cap concurrency at C<min(parallel, 2)>.
+
+=item C<retry_wait>
+
+Cooldown seconds between retry passes (default C<30>, validated via
+C<FiniteNonNegNum>).
+
+=item C<backoff_base>
+
+Base seconds for exponential per-file retry backoff (default C<5>, validated
+via C<FiniteNonNegNum>).
+
+=item C<timeout>
+
+Network timeout in seconds passed to downloaders (default C<120>, minimum
+C<10>).
+
+=item C<fail_fast>
+
+Boolean aborting remaining spawns and skipping retry passes after the first
+failure (default C<0>).
+
+=item C<progress_enabled>
+
+Optional boolean overriding automatic TTY detection in
+L<AI::SaveTheModels::UI::Progress>. Defaults to C<undef>.
+
+=item C<quiet>
+
+Boolean suppressing progress and event output on stdout/stderr (default C<0>).
+
+=item C<downloader>
+
+Lazy downloader consuming L<AI::SaveTheModels::Role::Downloader>. Probes
+L<AI::SaveTheModels::Downloader::Curl> first (allocating C<_cfg_dir> only if
+C<curl> is available) and falls back to
+L<AI::SaveTheModels::Downloader::HTTPTiny>.
+
+=item C<ledger>
+
+Lazy L<AI::SaveTheModels::Integrity::Ledger> anchored at
+C<E<lt>models_dirE<gt>/.verified_hashes.json>.
+
+=item C<worker>
+
+Lazy L<AI::SaveTheModels::Transfer::Worker> configured with C<verify>,
+C<retries>, and C<backoff_base>.
+
+=back
+
+=head1 SUBROUTINES/METHODS
+
+=over 4
+
+=item C<< $pool->run($raw_items) >>
+
+Normalizes C<$raw_items> (arrayref of
+L<AI::SaveTheModels::Transfer::QueueItem> objects or hashrefs), acquires
+C<.stm.lock>, executes the primary batch (async or sync) and any cooldown
+retry passes, flushes the ledger, removes C<_cfg_dir>, and returns a summary
+hashref with keys C<ok>, C<succeeded>, C<failed>, C<interrupted>, optional
+C<signal>, and C<exit_code> (C<0> success, C<1> failure, C<130> C<INT>, C<143>
+C<TERM>/C<HUP>/C<BREAK>).
+
+=item C<< $pool->DESTROY >>
+
+Safely removes any lazily created private C<_cfg_dir> while localizing
+C<$!>, C<$?>, C<$@>, and C<$^E>.
+
+=back
+
+=head1 DIAGNOSTICS
+
+=over 4
+
+=item C<ERROR: Conflicting queue destination collision for 'E<lt>destE<gt>' ...>
+
+Thrown during queue normalization when two entries target the same exact or
+case-folded destination path with differing URLs or SHA256 digests.
+
+=item C<!!  [FAIL] E<lt>destE<gt>: E<lt>reasonE<gt>>
+
+Logged via L<AI::SaveTheModels::UI::Progress> and recorded in
+C<< $summary->{failed} >> when spawning, downloading, size validation, SHA256
+verification, or atomic replacement fails.
+
+=item Type coercion failures on numeric attributes
+
+Non-finite values (C<NaN>, C<Inf>, C<-Inf>), negative floats on
+C<FiniteNonNegNum> attributes, or references fail C<Types::Standard> /
+L<AI::SaveTheModels::Types> validation at construction time.
+
+=back
+
+=head1 CONFIGURATION AND ENVIRONMENT
+
+This module reads no environment variables directly. Proxy, TLS, and
+C<HF_TOKEN> handling are delegated to the active downloader instance.
+
+=head1 DEPENDENCIES
+
+=over 4
+
+=item *
+
+Perl 5.36 or later (C<use v5.36;>).
+
+=item *
+
+Core modules: L<Digest::SHA>, L<File::Basename>, L<File::Path>, L<File::Spec>,
+L<POSIX>, L<Scalar::Util>, L<Time::HiRes>.
+
+=item *
+
+CPAN modules: L<Moo>, L<Types::Standard> (plus L<Proc::Background> via
+L<AI::SaveTheModels::Downloader::Curl>).
+
+=item *
+
+Distribution modules: L<AI::SaveTheModels::Downloader::Curl>,
+L<AI::SaveTheModels::Downloader::HTTPTiny>,
+L<AI::SaveTheModels::Integrity::Ledger>, L<AI::SaveTheModels::Platform>,
+L<AI::SaveTheModels::Security>, L<AI::SaveTheModels::Transfer::QueueItem>,
+L<AI::SaveTheModels::Transfer::Worker>, L<AI::SaveTheModels::Types>,
+L<AI::SaveTheModels::UI::Progress>.
+
+=back
+
+=head1 INCOMPATIBILITIES
+
+On Windows (C<is_win()>), C<parallel> is capped at C<32> worker slots to stay
+within safe Win32 handle/process polling limits.
+
+=head1 BUGS AND LIMITATIONS
+
+=over 4
+
+=item *
+
+If the selected downloader does not implement C<spawn_download> (such as
+L<AI::SaveTheModels::Downloader::HTTPTiny>), C<run> executes sequentially via
+C<_run_batch_sync> regardless of C<parallel>.
+
+=item *
+
+When a signal arrives during C<sleep>, cooperative cancellation takes effect
+after the short poll interval (50 ms async, 100 ms cooldown wait) or after
+an active synchronous download returns.
+
+=back
 
 =head1 AUTHOR
 
 Christos Argyropoulos <chrisarg@cpan.org>
 
-=head1 LICENSE AND COPYRIGHT
+=head1 LICENCE AND COPYRIGHT
 
-Copyright 2026 Christos Argyropoulos. Licensed under the Apache License, Version 2.0.
+Copyright 2026 Christos Argyropoulos.
+
+Licensed under the Apache License, Version 2.0 (the "License"); you may not
+use this file except in compliance with the License. You may obtain a copy of
+the License at L<http://www.apache.org/licenses/LICENSE-2.0>.
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS, WITHOUT
+WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. See the
+License for the specific language governing permissions and limitations under
+the License.
 
 =cut
-
-1;

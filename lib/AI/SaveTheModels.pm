@@ -41,7 +41,7 @@ use AI::SaveTheModels::Transfer::Pool;
 has config_file => (
     is      => 'ro',
     isa     => Str,
-    default => sub { 'ai_config.yaml' },
+    default => sub {'ai_config.yaml'},
 );
 
 has base_dir => (
@@ -59,13 +59,13 @@ has models_dir => (
 has timeout => (
     is      => 'ro',
     isa     => Int,
-    default => sub { 120 },
+    default => sub {120},
 );
 
 has quiet => (
     is      => 'ro',
     isa     => Bool,
-    default => sub { 0 },
+    default => sub {0},
 );
 
 # Security invariant (SEC-03): Default-deny risky config-driven build flags,
@@ -73,7 +73,7 @@ has quiet => (
 has trust_config => (
     is      => 'ro',
     isa     => Bool,
-    default => sub { 0 },
+    default => sub {0},
 );
 
 has schema => (
@@ -105,7 +105,7 @@ has engines => (
 has downloader => (
     is      => 'ro',
     isa     => Maybe [ sub { ref( $_[0] ) } ],
-    default => sub { undef },
+    default => sub {undef},
 );
 
 has installed_catalog => (
@@ -114,6 +114,35 @@ has installed_catalog => (
     builder => '_build_installed_catalog',
 );
 
+=for architecture
+Facade orchestrating configuration loading, source registries, engine drivers,
+transfer pooling, cryptographic verification, and two-phase removal. Heavy
+collaborators (`schema`, `http`, `sources`, `engines`, `installed_catalog`)
+are built lazily so lightweight calls such as `doctor` or `init_config` never
+require an existing `ai_config.yaml` or network access. Any mutating operation
+that rewrites `config_file` calls `_invalidate_config_caches` to clear both
+`schema` and `sources` together, preventing stale `theaidb.cache_dir` or
+catalog state from leaking across subsequent operations on the same object.
+`trust_config` defaults to 0 (default-deny) and propagates into both engine
+builds (`build_engines`/`pull`) and runtime command construction (`run_model`).
+
+=cut
+
+=for concurrency
+Mutating operations acquire non-blocking advisory `flock()` locks in sorted
+canonical path order via `AI::SaveTheModels::Platform::with_locks`:
+`.stm.base.lock` guards engine builds, `archives/`, `.installed_catalog.json`,
+and `run_model.pl`, while `.stm.lock` guards weight transfers, `.part` files,
+and `.verified_hashes.json`. Locks are PID-reentrant within a single process
+so nested calls (`pull` -> `Transfer::Pool::run`, `remove` ->
+`Config::Loader::remove_entries`) cannot self-deadlock. During `pull`, engine
+and Python build failures are non-fatal by default (recorded in `failed_env`
+with final exit status `1`) so archival weight downloads continue unless
+`fail_fast` is explicitly requested.
+
+=cut
+
+# Trivial lazy attribute builders and canonical lock-path accessors.
 sub _build_models_dir ($self) {
     return default_models_dir( $self->base_dir );
 }
@@ -122,15 +151,25 @@ sub _build_schema ($self) {
     return AI::SaveTheModels::Config::Loader->load_file( $self->config_file );
 }
 
+# DEFENSIVE: Clamp API metadata HTTP timeouts to 30s when global timeout > 60s
+# so stalled registry queries fail promptly while long downloads keep full timeout.
 sub _build_http ($self) {
     my $t = $self->timeout;
     $t = 30 if $t > 60;
     return AI::SaveTheModels::HTTP->new( timeout => $t );
 }
 
+#-----------------------------------------------------------------------------
+# Purpose : Construct the Source::Registry with defensive shallow copies of
+#           configured source hashes and anchored relative cache directories.
+# Args    : $self - AI::SaveTheModels instance.
+# Returns : AI::SaveTheModels::Source::Registry instance.
+# Throws  : None (schema loading failures are caught and fall back to {}).
+#-----------------------------------------------------------------------------
 sub _build_sources ($self) {
     my $orig = eval { $self->schema->sources } // {};
     my %sc;
+    # Shallow-copy nested source hashes so cache_dir anchoring never mutates schema state.
     for my $k ( keys %$orig ) {
         my $v = $orig->{$k};
         $sc{$k} = ref($v) eq 'HASH' ? {%$v} : $v;
@@ -152,8 +191,7 @@ sub _build_sources ($self) {
 
 sub _build_engines ($self) {
     return AI::SaveTheModels::Engine::Registry->new(
-        ( defined $self->downloader ? ( downloader => $self->downloader ) : () ),
-    );
+        ( defined $self->downloader ? ( downloader => $self->downloader ) : () ), );
 }
 
 sub _build_installed_catalog ($self) {
@@ -175,6 +213,18 @@ sub _invalidate_config_caches ($self) {
     return;
 }
 
+#-----------------------------------------------------------------------------
+# Purpose : Render a v2 ai_config.yaml from a bundled hardware profile and
+#           starter catalog, optionally writing it atomically to disk.
+# Args    : $self - AI::SaveTheModels instance.
+#           %opts - Optional named arguments:
+#                   profile => Profile name (default 'cpu-only')
+#                   catalog => Starter catalog name (default 'default')
+#                   out     => Output path (default $self->config_file)
+#                   dry_run => Bool; skip writing to disk when true
+# Returns : HashRef { profile => Str, out => Str, yaml => Str }.
+# Throws  : Dies on unknown profile/catalog or atomic file write failure.
+#-----------------------------------------------------------------------------
 sub init_config ( $self, %opts ) {
     my $profile = $opts{profile} // 'cpu-only';
     my $catalog = $opts{catalog} // 'default';
@@ -196,20 +246,31 @@ sub init_config ( $self, %opts ) {
     };
 }
 
+#-----------------------------------------------------------------------------
+# Purpose : Probe Perl runtime, optional CPAN/Alien providers, host binaries,
+#           GPU SDKs, and OS package installation hints for diagnostics.
+# Args    : $self - AI::SaveTheModels instance.
+# Returns : HashRef containing perl_version, os, cpu_jobs, cpan_recommended,
+#           aliens, tools, gpu_sdks, install_hints, and downloader_mode.
+# Throws  : None (optional module probes are isolated inside block eval).
+#-----------------------------------------------------------------------------
 sub doctor ($self) {
+    # Phase 1: Detect host OS metadata, install hints, and GPU toolkits.
     my $os    = detect_os_info();
     my $hints = install_hints($os);
     my $gpus  = detect_gpu_sdks();
 
+    # Phase 2: Probe recommended CPAN speedup modules without string eval.
     # Security invariant (SEC-04): Load optional CPAN/Alien modules via block eval
     # and require path instead of string eval.
     my %cpan_recommended;
     for my $m (qw(Term::ReadKey Cpanel::JSON::XS)) {
         ( my $f = "$m.pm" ) =~ s{::}{/}g;
-        local $@;
+        local $@;    # Prevent probe errors from clobbering caller's $@
         $cpan_recommended{$m} = eval { require $f; 1 } ? 1 : 0;
     }
 
+    # Phase 3: Probe soft Alien::* tool providers and inspect bin_dir().
     my %aliens;
     for my $m (qw(Alien::curl Alien::cmake3 Alien::gmake)) {
         ( my $f = "$m.pm" ) =~ s{::}{/}g;
@@ -221,6 +282,7 @@ sub doctor ($self) {
         };
     }
 
+    # Phase 4: Resolve external toolchain binaries in PATH -> Alien::* order.
     my %tools;
     for my $t (qw(curl git cmake gmake make gcc g++ clang cargo python3 uv espeak-ng)) {
         $tools{$t} = resolve_tool_with_source($t);
@@ -239,16 +301,27 @@ sub doctor ($self) {
     };
 }
 
+#-----------------------------------------------------------------------------
+# Purpose : Return summary records for either configured catalog models or
+#           locally installed models in .installed_catalog.json.
+# Args    : $self - AI::SaveTheModels instance.
+#           %opts - Optional named arguments:
+#                   installed => Bool; list .installed_catalog.json entries
+#                   tiers     => ArrayRef[Str] filter for configured models
+#                   models    => ArrayRef[Str] filter for configured models
+# Returns : ArrayRef of summary HashRefs (id/tier/kind/source/engine or
+#           id/type/tier/engine/path when installed => 1).
+# Throws  : Dies on invalid config or catalog decode failure.
+#-----------------------------------------------------------------------------
 sub list_models ( $self, %opts ) {
     if ( $opts{installed} ) {
         my $cat = $self->installed_catalog->load;
         return [
             map {
-                {
-                    id     => $_,
-                    type   => $cat->{$_}{type}   // 'unknown',
-                    tier   => $cat->{$_}{tier}   // '',
-                    engine => $cat->{$_}{engine} // '',
+                {   id     => $_,
+                    type   => $cat->{$_}{type}    // 'unknown',
+                    tier   => $cat->{$_}{tier}    // '',
+                    engine => $cat->{$_}{engine}  // '',
                     path   => $cat->{$_}{default} // '',
                 }
             } sort keys %$cat
@@ -261,8 +334,7 @@ sub list_models ( $self, %opts ) {
     );
     return [
         map {
-            {
-                id     => $_->id,
+            {   id     => $_->id,
                 tier   => $_->tier,
                 kind   => $_->kind,
                 source => $_->source_display,
@@ -272,12 +344,24 @@ sub list_models ( $self, %opts ) {
     ];
 }
 
+#-----------------------------------------------------------------------------
+# Purpose : Resolve remote file lists and aggregate exact byte counts for
+#           selected models without downloading weight payloads.
+# Args    : $self - AI::SaveTheModels instance.
+#           %opts - Optional named arguments:
+#                   tiers  => ArrayRef[Str]
+#                   models => ArrayRef[Str]
+# Returns : HashRef { models => ArrayRef, total_files => Int,
+#           total_bytes => Int, errors => ArrayRef }.
+# Throws  : Dies on invalid config selection; per-model resolution failures
+#           are captured and sanitized in the returned errors arrayref.
+#-----------------------------------------------------------------------------
 sub measure_size ( $self, %opts ) {
     my $selected = $self->schema->select_models(
         tiers  => $opts{tiers},
         models => $opts{models},
     );
-    my ( @rows, @errors );
+    my ( @rows,        @errors );
     my ( $grand_files, $grand_bytes ) = ( 0, 0 );
 
     for my $m (@$selected) {
@@ -301,14 +385,14 @@ sub measure_size ( $self, %opts ) {
             }
             $grand_files += scalar(@$files);
             $grand_bytes += $bytes;
-            push @rows, {
-                id      => $m->id,
+            push @rows,
+              { id      => $m->id,
                 tier    => $m->tier,
                 kind    => $m->kind,
                 files   => scalar(@$files),
                 bytes   => $bytes,
                 unknown => $unk,
-            };
+              };
         }
         catch ($e) {
             chomp $e;
@@ -324,12 +408,33 @@ sub measure_size ( $self, %opts ) {
     };
 }
 
+#-----------------------------------------------------------------------------
+# Purpose : Build or install selected configured engines and Python venvs
+#           under the canonical .stm.base.lock advisory lock.
+# Args    : $self - AI::SaveTheModels instance.
+#           %opts - Optional named arguments:
+#                   engine_ids       => ArrayRef[Str] subset filter
+#                   skip_build       => Bool; skip non-python engines
+#                   skip_python      => Bool; skip python_venv engines
+#                   resume           => Bool; honor completion stamps
+#                   jobs             => Int parallel build jobs
+#                   retries          => Int retry count
+#                   archive_engines  => Bool; persist source/release archives
+#                   capture          => Bool; capture build subprocess output
+#                   trust_config     => Bool (default $self->trust_config)
+#                   allow_unverified => Bool; override release_binary sha256
+#                   fail_fast        => Bool; die on first engine failure
+# Returns : HashRef { ok => Bool, built => ArrayRef, failed_env => HashRef }.
+# Throws  : Dies on lock contention/failure, or on first build error when
+#           fail_fast => 1.
+#-----------------------------------------------------------------------------
 sub build_engines ( $self, %opts ) {
     my $skip_build  = $opts{skip_build}  ? 1 : 0;
     my $skip_python = $opts{skip_python} ? 1 : 0;
     my $fail_fast   = $opts{fail_fast}   ? 1 : 0;
     my %want_ids    = map { $_ => 1 } grep { defined && length } @{ $opts{engine_ids} // [] };
 
+    # Phase 1: Filter configured engines by explicit ID list and skip flags.
     my @targets;
     for my $e ( @{ $self->schema->engines } ) {
         next if %want_ids && !$want_ids{ $e->id };
@@ -341,6 +446,7 @@ sub build_engines ( $self, %opts ) {
 
     return { ok => 1, built => [], failed_env => {} } unless @targets;
 
+    # Phase 2: Acquire .stm.base.lock and execute each target engine builder.
     return with_locks(
         [ $self->base_lock_path ],
         sub {
@@ -350,12 +456,14 @@ sub build_engines ( $self, %opts ) {
                     my $res = $self->engines->install_engine(
                         $e,
                         $self->base_dir,
-                        resume           => ( $opts{resume}          ? 1 : 0 ),
-                        jobs             => $opts{jobs},
-                        retries          => $opts{retries},
-                        archive_engines  => ( $opts{archive_engines} ? 1 : 0 ),
-                        capture          => ( $opts{capture} // 0 ),
-                        trust_config     => ( exists $opts{trust_config} ? $opts{trust_config} : $self->trust_config ) ? 1 : 0,
+                        resume          => ( $opts{resume} ? 1 : 0 ),
+                        jobs            => $opts{jobs},
+                        retries         => $opts{retries},
+                        archive_engines => ( $opts{archive_engines} ? 1 : 0 ),
+                        capture         => ( $opts{capture} // 0 ),
+                        trust_config    => (
+                            exists $opts{trust_config} ? $opts{trust_config} : $self->trust_config
+                        ) ? 1 : 0,
                         allow_unverified => ( $opts{allow_unverified} ? 1 : 0 ),
                     );
                     push @built, $res;
@@ -377,6 +485,7 @@ sub build_engines ( $self, %opts ) {
     );
 }
 
+# Map a ModelSpec kind/engine pair to its .installed_catalog.json type tag.
 sub _catalog_type_for_model ($m) {
     my $k = $m->kind;
     return 'llm'       if $k eq 'hf_gguf';
@@ -388,30 +497,49 @@ sub _catalog_type_for_model ($m) {
     return 'generic';
 }
 
+#-----------------------------------------------------------------------------
+# Purpose : Execute the staged acquisition pipeline: engine/venv builds,
+#           remote model resolution, parallel resumable transfer with SHA256
+#           verification, and .installed_catalog.json merge.
+# Args    : $self - AI::SaveTheModels instance.
+#           %opts - Optional named arguments:
+#                   tiers, models, parallel, jobs, skip_build, skip_python,
+#                   skip_models, resume, verify, progress, retries,
+#                   retry_passes, retry_wait, backoff_base, timeout,
+#                   archive_engines, fail_fast, quiet, capture, trust_config.
+# Returns : HashRef { ok => Bool, exit_code => Int, built => ArrayRef,
+#           failed_env => HashRef, failed_models => HashRef,
+#           transfer => HashRef, installed => HashRef }.
+# Throws  : Dies on lock failure, or on first error when fail_fast => 1.
+#-----------------------------------------------------------------------------
 sub pull ( $self, %opts ) {
     my $skip_build  = $opts{skip_build}  ? 1 : 0;
     my $skip_python = $opts{skip_python} ? 1 : 0;
     my $skip_models = $opts{skip_models} ? 1 : 0;
     my $fail_fast   = $opts{fail_fast}   ? 1 : 0;
 
-    # Stage 1 & 2: Engine & Python provisioning (non-fatal by default unless --fail-fast)
+    # Phase 1: Engine & Python provisioning (non-fatal by default unless --fail-fast).
     my $build_res = $self->build_engines(
-        skip_build       => $skip_build,
-        skip_python      => $skip_python,
-        resume           => $opts{resume},
-        jobs             => $opts{jobs},
-        retries          => $opts{retries},
-        archive_engines  => $opts{archive_engines},
-        fail_fast        => $fail_fast,
-        capture          => $opts{capture},
-        trust_config     => ( exists $opts{trust_config} ? $opts{trust_config} : $self->trust_config ) ? 1 : 0,
-        allow_unverified => ( exists $opts{verify} && !$opts{verify} ? 1 : 0 ),
+        skip_build      => $skip_build,
+        skip_python     => $skip_python,
+        resume          => $opts{resume},
+        jobs            => $opts{jobs},
+        retries         => $opts{retries},
+        archive_engines => $opts{archive_engines},
+        fail_fast       => $fail_fast,
+        capture         => $opts{capture},
+        trust_config => ( exists $opts{trust_config} ? $opts{trust_config} : $self->trust_config )
+        ? 1
+        : 0,
+        allow_unverified => ( exists $opts{verify} && !$opts{verify} ? 1 : 0 )
+        ,    # Explicit verify => 0 allows unverified release_binary
     );
     my %failed_env = %{ $build_res->{failed_env} };
 
     my ( %failed_models, %new_installed );
     my $transfer_res = { ok => 1, succeeded => [], failed => [], interrupted => 0, exit_code => 0 };
 
+    # Phase 2: Resolve selected models and enqueue download files.
     if ( !$skip_models ) {
         my $selected = $self->schema->select_models(
             tiers  => $opts{tiers},
@@ -448,6 +576,7 @@ sub pull ( $self, %opts ) {
             }
         }
 
+        # Phase 3: Run Transfer::Pool and update .installed_catalog.json under locks.
         with_locks(
             [ $self->base_lock_path, $self->models_lock_path ],
             sub {
@@ -463,8 +592,8 @@ sub pull ( $self, %opts ) {
                         timeout      => $opts{timeout}      // $self->timeout,
                         fail_fast    => $fail_fast,
                         quiet        => ( $opts{quiet} // $self->quiet ),
-                        ( defined $opts{progress}   ? ( progress_enabled => $opts{progress} ) : () ),
-                        ( defined $self->downloader ? ( downloader       => $self->downloader ) : () ),
+                        ( defined $opts{progress} ? ( progress_enabled => $opts{progress} ) : () ),
+                        ( defined $self->downloader ? ( downloader => $self->downloader )   : () ),
                     );
                     $transfer_res = $pool->run( \@queue );
 
@@ -473,13 +602,18 @@ sub pull ( $self, %opts ) {
                         my $mid = $f->{item}->model_id;
                         push @{ $fail_by_model{$mid} }, basename( $f->{item}->dest );
                     }
+                    # DEFENSIVE: Drop incomplete python/strata snapshots and models
+                    # missing required primary/auxiliary weights from .installed_catalog.json
+                    # so `stm run` never treats a partial install as ready.
                     for my $mid ( keys %fail_by_model ) {
-                        $failed_models{$mid} = 'failed file(s): ' . join( ', ', @{ $fail_by_model{$mid} } );
+                        $failed_models{$mid}
+                          = 'failed file(s): ' . join( ', ', @{ $fail_by_model{$mid} } );
                         if ( my $inst = $new_installed{$mid} ) {
                             delete $new_installed{$mid}
                               if $inst->{type} eq 'python'
                               || $inst->{type} eq 'strata'
-                              || grep { $inst->{$_} && !-f $inst->{$_} } qw(default vae clip_l t5xxl);
+                              || grep { $inst->{$_} && !-f $inst->{$_} }
+                              qw(default vae clip_l t5xxl);
                         }
                     }
                 }
@@ -489,10 +623,11 @@ sub pull ( $self, %opts ) {
         );
     }
 
-    my $exit_code =
-        $transfer_res->{interrupted}          ? $transfer_res->{exit_code}
-      : ( %failed_env || %failed_models )     ? 1
-      :                                         0;
+    # Phase 4: Compute aggregate exit code honoring signal interrupts first.
+    my $exit_code
+      = $transfer_res->{interrupted}      ? $transfer_res->{exit_code}
+      : ( %failed_env || %failed_models ) ? 1
+      :                                     0;
 
     return {
         ok            => ( $exit_code == 0 ) ? 1 : 0,
@@ -505,21 +640,35 @@ sub pull ( $self, %opts ) {
     };
 }
 
+#-----------------------------------------------------------------------------
+# Purpose : Perform a deep uncached SHA256 integrity audit either online
+#           against remote sources or air-gapped offline against a manifest.
+# Args    : $self - AI::SaveTheModels instance.
+#           %opts - Optional named arguments:
+#                   offline        => Bool; use local manifest (no network)
+#                   manifest       => Str path (default <models_dir>/manifest.json)
+#                   public_key     => Str Ed25519 key path/material
+#                   sig_path       => Str explicit detached .sig path
+#                   strict         => Bool; fail on unlisted files in offline mode
+#                   allow_empty    => Bool; allow zero-entry offline manifest
+#                   tiers, models  => ArrayRef[Str] filters for online mode
+#                   verify_sources => ArrayRef[Str] online verification sources
+# Returns : Auditor result HashRef (ok, mode, counts, results, warnings, ...).
+# Throws  : Dies on invalid/symlink manifest or signature verification failure.
+#-----------------------------------------------------------------------------
 sub verify ( $self, %opts ) {
     my $auditor = AI::SaveTheModels::Integrity::Auditor->new(
-        sources => ( $opts{offline} ? undef : $self->sources ),
-    );
+        sources => ( $opts{offline} ? undef : $self->sources ), );
 
     if ( $opts{offline} ) {
-        my $manifest = $opts{manifest}
-          // File::Spec->catfile( $self->models_dir, 'manifest.json' );
+        my $manifest = $opts{manifest} // File::Spec->catfile( $self->models_dir, 'manifest.json' );
         return $auditor->audit_offline(
             $self->models_dir,
             $manifest,
-            ( defined $opts{public_key}  ? ( public_key  => $opts{public_key} )  : () ),
-            ( defined $opts{sig_path}    ? ( sig_path    => $opts{sig_path} )    : () ),
-            ( exists $opts{strict}       ? ( strict      => $opts{strict} )      : () ),
-            ( exists $opts{allow_empty}  ? ( allow_empty => $opts{allow_empty} ) : () ),
+            ( defined $opts{public_key} ? ( public_key  => $opts{public_key} )  : () ),
+            ( defined $opts{sig_path}   ? ( sig_path    => $opts{sig_path} )    : () ),
+            ( exists $opts{strict}      ? ( strict      => $opts{strict} )      : () ),
+            ( exists $opts{allow_empty} ? ( allow_empty => $opts{allow_empty} ) : () ),
         );
     }
 
@@ -532,7 +681,22 @@ sub verify ( $self, %opts ) {
     );
 }
 
+#-----------------------------------------------------------------------------
+# Purpose : Query a configured source registry for new permissively licensed
+#           models, format YAML snippets, and optionally write or append them.
+# Args    : $self - AI::SaveTheModels instance.
+#           %opts - Optional named arguments:
+#                   source, authors, searches, filters, trending, limit, sort,
+#                   match, exclude, include_gated, inspect_files,
+#                   api_license_filter, tier, kind, permissive_only, licenses,
+#                   add_licenses, dry_run, out, append.
+# Returns : Discovery result HashRef including candidates, yaml_snippet, and
+#           optional wrote_out / appended_to paths.
+# Throws  : Dies on unknown source, HTTP/API failure, invalid regex, or YAML
+#           write/append failure.
+#-----------------------------------------------------------------------------
 sub scan ( $self, %opts ) {
+    # Phase 1: Select source plugin and build effective SPDX license policy.
     my $source_name = $opts{source} // 'huggingface';
     my $src         = $self->sources->get($source_name);
 
@@ -542,6 +706,7 @@ sub scan ( $self, %opts ) {
         add_licenses    => $opts{add_licenses},
     );
 
+    # Phase 2: Load known repos/IDs when config_file exists to deduplicate hits.
     my ( $known_repos, $known_ids ) = ( {}, {} );
     if ( -f $self->config_file ) {
         my $sc = $self->schema;
@@ -549,17 +714,18 @@ sub scan ( $self, %opts ) {
         $known_ids   = $sc->known_model_ids;
     }
 
+    # Phase 3: Execute discovery query and render candidate YAML snippet.
     my $res = $src->discover(
         authors            => $opts{authors}  // [],
         searches           => $opts{searches} // [],
         filters            => $opts{filters}  // [],
         trending           => $opts{trending} ? 1 : 0,
-        limit              => $opts{limit}    // 50,
-        sort               => $opts{sort}     // 'lastModified',
+        limit              => $opts{limit} // 50,
+        sort               => $opts{sort}  // 'lastModified',
         match              => $opts{match},
         exclude            => $opts{exclude},
-        include_gated      => $opts{include_gated} ? 1 : 0,
-        inspect_files      => $opts{inspect_files} ? 1 : 0,
+        include_gated      => $opts{include_gated}      ? 1 : 0,
+        inspect_files      => $opts{inspect_files}      ? 1 : 0,
         api_license_filter => $opts{api_license_filter} ? 1 : 0,
         tier               => $opts{tier} // 'sweetspot',
         kind               => $opts{kind} // 'auto',
@@ -571,16 +737,15 @@ sub scan ( $self, %opts ) {
     my $snippet = AI::SaveTheModels::Config::Loader->format_candidate_entries( $res->{candidates} );
     $res->{yaml_snippet} = $snippet;
 
+    # Phase 4: Persist candidates to standalone file and/or append to config.
     if ( !$opts{dry_run} && @{ $res->{candidates} } ) {
         if ( defined $opts{out} && length $opts{out} ) {
             AI::SaveTheModels::Config::Loader->write_candidates( $opts{out}, $res->{candidates} );
             $res->{wrote_out} = $opts{out};
         }
         if ( $opts{append} ) {
-            AI::SaveTheModels::Config::Loader->append_models(
-                $self->config_file,
-                $res->{candidates},
-            );
+            AI::SaveTheModels::Config::Loader->append_models( $self->config_file,
+                $res->{candidates}, );
             $res->{appended_to} = $self->config_file;
             $self->_invalidate_config_caches;
         }
@@ -589,6 +754,17 @@ sub scan ( $self, %opts ) {
     return $res;
 }
 
+#-----------------------------------------------------------------------------
+# Purpose : Diff remote repository file trees against local on-disk files
+#           without hashing to report missing or size-changed model payloads.
+# Args    : $self - AI::SaveTheModels instance.
+#           %opts - Optional named arguments:
+#                   tiers  => ArrayRef[Str]
+#                   models => ArrayRef[Str]
+# Returns : HashRef { updates => ArrayRef, warnings => ArrayRef }.
+# Throws  : Dies on invalid config; per-model query failures are sanitized and
+#           collected in warnings.
+#-----------------------------------------------------------------------------
 sub check_updates ( $self, %opts ) {
     my $selected = $self->schema->select_models(
         tiers  => $opts{tiers},
@@ -612,6 +788,7 @@ sub check_updates ( $self, %opts ) {
             next;
         }
 
+        # Compare each resolved remote file against its non-symlink local size.
         my @changed;
         for my $f ( @{ $resolved->{files} } ) {
             my $local_sz = file_size_nosymlink( $f->{dest} );
@@ -623,21 +800,21 @@ sub check_updates ( $self, %opts ) {
                 && $f->{size} =~ /\A[0-9]+\z/
                 && $local_sz != $f->{size} )
             {
-                push @changed, {
-                    rel_path    => $f->{rel_path},
+                push @changed,
+                  { rel_path    => $f->{rel_path},
                     reason      => "size differs (local=$local_sz remote=$f->{size})",
                     local_size  => $local_sz,
                     remote_size => $f->{size},
-                };
+                  };
             }
         }
 
         if (@changed) {
-            push @updates, {
-                id      => $m->id,
+            push @updates,
+              { id      => $m->id,
                 repo    => $m->repo,
                 changes => \@changed,
-            };
+              };
         }
     }
 
@@ -647,7 +824,21 @@ sub check_updates ( $self, %opts ) {
     };
 }
 
+#-----------------------------------------------------------------------------
+# Purpose : Resolve an installed model and its configured engine driver, build
+#           a shell-free argv vector, and execute (or dry-run) the engine.
+# Args    : $self     - AI::SaveTheModels instance.
+#           $model_id - Configured model ID string.
+#           %opts     - Optional named arguments forwarded to build_launch_cmd
+#                       (quant, host, port, cli, server, extra_args,
+#                       trust_config) plus dry_run => Bool.
+# Returns : Info HashRef for informational drivers (e.g. PythonVenv), or the
+#           return value of $drv->launch(...).
+# Throws  : Dies if model is unknown/uninstalled, binary resolution fails,
+#           trust_config blocks an external Generic binary, or flags are unsafe.
+#-----------------------------------------------------------------------------
 sub run_model ( $self, $model_id, %opts ) {
+    # Phase 1: Look up ModelSpec and installed catalog (or on-disk fallback).
     my $model_spec = $self->schema->model_by_id($model_id)
       or die "ERROR: Unknown model '$model_id' in configuration.\n";
 
@@ -666,21 +857,32 @@ sub run_model ( $self, $model_id, %opts ) {
         };
     }
 
+    # Phase 2: Resolve engine spec (synthesizing built-in defaults if omitted).
     my $engine_id   = $entry->{engine} // $model_spec->effective_engine;
     my $engine_spec = $self->schema->engine_by_id($engine_id)
       // AI::SaveTheModels::Config::EngineSpec->new(
-        id      => $engine_id,
-        driver  => ( $engine_id eq 'llama.cpp' ? 'LlamaCpp' : $engine_id eq 'strata' ? 'Strata' : $engine_id eq 'whisper.cpp' ? 'WhisperCpp' : $engine_id eq 'stable-diffusion.cpp' ? 'StableDiffusionCpp' : $engine_id eq 'python-default' ? 'PythonVenv' : 'Generic' ),
+        id     => $engine_id,
+        driver => (
+              $engine_id eq 'llama.cpp'            ? 'LlamaCpp'
+            : $engine_id eq 'strata'               ? 'Strata'
+            : $engine_id eq 'whisper.cpp'          ? 'WhisperCpp'
+            : $engine_id eq 'stable-diffusion.cpp' ? 'StableDiffusionCpp'
+            : $engine_id eq 'python-default'       ? 'PythonVenv'
+            :                                        'Generic'
+        ),
         builder => 'none',
       );
 
+    # Phase 3: Build shell-free command vector and launch (or return info hash).
     my $drv = $self->engines->get_engine( $engine_spec->driver );
     my $cmd = $drv->build_launch_cmd(
         $engine_spec,
         $model_spec,
         $entry,
         $self->base_dir,
-        trust_config => ( exists $opts{trust_config} ? $opts{trust_config} : $self->trust_config ) ? 1 : 0,
+        trust_config => ( exists $opts{trust_config} ? $opts{trust_config} : $self->trust_config )
+        ? 1
+        : 0,
         %opts,
     );
 
@@ -688,20 +890,38 @@ sub run_model ( $self, $model_id, %opts ) {
     return $drv->launch( $cmd, dry_run => ( $opts{dry_run} ? 1 : 0 ) );
 }
 
+#-----------------------------------------------------------------------------
+# Purpose : Walk models_dir and atomically export an offline SHA256 manifest
+#           JSON (with optional detached Ed25519 signature).
+# Args    : $self     - AI::SaveTheModels instance.
+#           $out_path - Destination manifest JSON path.
+#           %opts     - Optional arguments forwarded to Manifest->export_dir
+#                       (e.g. sign_key => $pem_or_path).
+# Returns : Export metadata HashRef returned by Integrity::Manifest->export_dir.
+# Throws  : Dies on unreadable models_dir, signing failure, or write error.
+#-----------------------------------------------------------------------------
 sub export_manifest ( $self, $out_path, %opts ) {
-    return AI::SaveTheModels::Integrity::Manifest->export_dir(
-        $self->models_dir,
-        $out_path,
-        %opts,
-    );
+    return AI::SaveTheModels::Integrity::Manifest->export_dir( $self->models_dir, $out_path,
+        %opts, );
 }
 
+#-----------------------------------------------------------------------------
+# Purpose : Generate a standalone mode-0755 core-Perl run_model.pl launcher
+#           under .stm.base.lock wired to resolved engine binaries.
+# Args    : $self      - AI::SaveTheModels instance.
+#           $dest_path - Output path (default <base_dir>/run_model.pl).
+#           %opts      - Optional arguments forwarded to
+#                        Catalog::Installed->export_standalone_launcher.
+# Returns : Export result from export_standalone_launcher.
+# Throws  : Dies on lock failure or atomic write error.
+#-----------------------------------------------------------------------------
 sub export_launcher ( $self, $dest_path = undef, %opts ) {
     $dest_path //= File::Spec->catfile( $self->base_dir, 'run_model.pl' );
 
     return with_locks(
         [ $self->base_lock_path ],
         sub {
+            # Resolve each standard engine binary without failing if optional engines are absent.
             my %bins;
             for my $pair (
                 [ llama_bin   => 'llama.cpp',            'LlamaCpp',           'llama-server' ],
@@ -712,21 +932,25 @@ sub export_launcher ( $self, $dest_path = undef, %opts ) {
               )
             {
                 my ( $key, $eid, $driver, $bin_name ) = @$pair;
-                my $spec = eval { $self->schema->engine_by_id($eid) }
-                  // AI::SaveTheModels::Config::EngineSpec->new( id => $eid, driver => $driver, builder => 'none' );
-                my $resolved = $self->engines->get_engine($driver)->resolve_binary( $spec, $self->base_dir, $bin_name );
+                my $spec
+                  = eval { $self->schema->engine_by_id($eid) }
+                  // AI::SaveTheModels::Config::EngineSpec->new(
+                    id      => $eid,
+                    driver  => $driver,
+                    builder => 'none'
+                  );
+                my $resolved = $self->engines->get_engine($driver)
+                  ->resolve_binary( $spec, $self->base_dir, $bin_name );
                 $bins{$key} = $resolved if defined $resolved;
             }
 
-            return $self->installed_catalog->export_standalone_launcher(
-                $dest_path,
-                %bins,
-                %opts,
-            );
+            return $self->installed_catalog->export_standalone_launcher( $dest_path, %bins,
+                %opts, );
         }
     );
 }
 
+# Build a Remover collaborator bound to the current dirs and optional schema.
 sub _build_remover ($self) {
     my $sc = -f $self->config_file ? eval { $self->schema } : undef;
     return AI::SaveTheModels::Remover->new(
@@ -737,10 +961,26 @@ sub _build_remover ($self) {
     );
 }
 
+#-----------------------------------------------------------------------------
+# Purpose : Build a read-only two-phase removal plan without mutating disk or
+#           acquiring locks.
+# Args    : $self - AI::SaveTheModels instance.
+#           %opts - Removal selector options forwarded to Remover->plan.
+# Returns : Removal plan HashRef.
+# Throws  : Dies on invalid selector combinations or containment violations.
+#-----------------------------------------------------------------------------
 sub plan_remove ( $self, %opts ) {
     return $self->_build_remover->plan(%opts);
 }
 
+#-----------------------------------------------------------------------------
+# Purpose : Plan (if no plan is supplied) and execute a safe two-phase removal,
+#           invalidating cached schema/sources when ai_config.yaml changes.
+# Args    : $self - AI::SaveTheModels instance.
+#           %opts - Either plan => $plan_hashref or Remover->plan selectors.
+# Returns : Execution summary HashRef returned by Remover->execute.
+# Throws  : Dies on invalid selectors, lock failure, or containment errors.
+#-----------------------------------------------------------------------------
 sub remove ( $self, %opts ) {
     my $remover = $self->_build_remover;
     my $plan    = $opts{plan} // $remover->plan(%opts);
@@ -751,11 +991,20 @@ sub remove ( $self, %opts ) {
     return $res;
 }
 
+1;
+
+__END__
+
 =encoding UTF-8
 
 =head1 NAME
 
 AI::SaveTheModels - Discover, archive, cryptographically verify, and run open-weight AI models locally
+
+=head1 VERSION
+
+This documentation refers to C<AI::SaveTheModels> distributed as part of the
+SaveTheModels v2 distribution.
 
 =head1 SYNOPSIS
 
@@ -863,7 +1112,7 @@ Two-phase safe disk and config removal via L<AI::SaveTheModels::Remover>
 
 =back
 
-=head1 CONSTRUCTOR ATTRIBUTES
+=head1 ATTRIBUTES
 
 =over 4
 
@@ -881,7 +1130,7 @@ C<%USERPROFILE%\local-ai> on Windows.
 =item C<models_dir>
 
 Directory where downloaded model weights, C<.verified_hashes.json>, and
-C<.stm.lock> reside. Defaults to C<< <base_dir>/models >>.
+C<.stm.lock> reside. Defaults to C<< E<lt>base_dirE<gt>/models >>.
 
 =item C<timeout>
 
@@ -891,6 +1140,15 @@ requests automatically clamp to C<30>s when C<< timeout > 60 >>).
 =item C<quiet>
 
 Boolean suppressing non-essential console progress output. Defaults to C<0>.
+
+=item C<trust_config>
+
+Boolean defaulting to C<0> (default-deny guardrail, C<SEC-03>). When false,
+sensitive C<engines[].env> overrides, unsafe CMake/Cargo/Make flags,
+non-standard URL/VCS/local-path pip specs, and C<system_tool> / path-qualified
+/ out-of-tree C<Generic> binaries are refused. Set C<< trust_config => 1 >>
+(or pass global C<--trust-config> on L<stm>) only for trusted
+C<ai_config.yaml> files.
 
 =item C<downloader>
 
@@ -904,20 +1162,22 @@ L<HTTP::Tiny>.
 Lazily constructed collaborators (L<AI::SaveTheModels::Config::Schema>,
 L<AI::SaveTheModels::HTTP>, L<AI::SaveTheModels::Source::Registry>,
 L<AI::SaveTheModels::Engine::Registry>, and
-L<AI::SaveTheModels::Catalog::Installed>). Call C<< $stm->clear_schema >> and
-C<< $stm->clear_sources >> to reload after external C<ai_config.yaml> edits
-(handled automatically by C<init_config>, C<scan(append =E<gt> 1)>, and
-C<remove(from_config =E<gt> 1)>).
+L<AI::SaveTheModels::Catalog::Installed>). Relative C<sources.theaidb.cache_dir>
+values are anchored under C<base_dir> when constructing C<sources> (C<SEC-05>).
+Call C<< $stm->clear_schema >> and C<< $stm->clear_sources >> to reload after
+external C<ai_config.yaml> edits (handled automatically by C<init_config>,
+C<< scan(append => 1) >>, and C<< remove(from_config => 1) >>).
 
 =back
 
-=head1 METHODS
+=head1 SUBROUTINES/METHODS
 
 =head2 C<< $stm->doctor() >>
 
 Probes the Perl runtime, recommended CPAN modules (C<Term::ReadKey>,
 C<Cpanel::JSON::XS>), optional C<Alien::*> tool providers (C<Alien::curl>,
-C<Alien::cmake3>, C<Alien::gmake>), host binaries (following strict
+C<Alien::cmake3>, C<Alien::gmake>) loaded via block C<eval> and C<require>
+path (never string C<eval>, C<SEC-04>), host binaries (following strict
 C<< explicit -> PATH -> Alien::* -> undef >> precedence), GPU toolkits
 (CUDA, Vulkan, ROCm, Metal), and OS-specific package installation commands.
 Returns a structured diagnostic hashref.
@@ -941,7 +1201,9 @@ C<.installed_catalog.json> (C<id>, C<type>, C<tier>, C<engine>, C<path>).
 =head2 C<< $stm->measure_size( %opts ) >>
 
 Resolves remote file lists and byte sizes for selected C<tiers> or C<models>
-without downloading weights. Returns:
+without downloading weights. Only ASCII non-negative integer sizes
+(C<\A[0-9]+\z>) are summed into C<total_bytes>; anything else increments
+C<unknown> (C<SEC-16>). Returns:
 
     {
         models      => [ { id => ..., tier => ..., kind => ..., files => $n, bytes => $b, unknown => $u }, ... ],
@@ -954,8 +1216,11 @@ without downloading weights. Returns:
 
 Acquires C<.stm.base.lock> and builds or installs configured engines matching
 optional C<< engine_ids => \@ids >>. Accepts C<skip_build>, C<skip_python>,
-C<resume>, C<jobs>, C<retries>, C<archive_engines>, C<fail_fast>, and
-C<capture>. Returns C<< { ok => $bool, built => \@results, failed_env => \%err_by_id } >>.
+C<resume>, C<jobs>, C<retries>, C<archive_engines>, C<fail_fast>, C<capture>,
+C<trust_config> (defaults to C<< $stm->trust_config >>), and
+C<allow_unverified> (overrides pinned 64-hex C<sha256> verification for
+C<release_binary> engines). Returns
+C<< { ok => $bool, built => \@results, failed_env => \%err_by_id } >>.
 
 =head2 C<< $stm->pull( %opts ) >>
 
@@ -982,9 +1247,12 @@ merging completed installations into C<.installed_catalog.json>.
 =back
 
 Accepts C<tiers>, C<models>, C<parallel>, C<jobs>, C<skip_build>,
-C<skip_python>, C<skip_models>, C<resume>, C<verify>, C<progress>, C<retries>,
-C<retry_passes>, C<retry_wait>, C<archive_engines>, C<fail_fast>, and C<quiet>.
-Returns C<< { ok => $bool, exit_code => $rc, built => \@built, failed_env => \%fe, failed_models => \%fm, transfer => $pool_res, installed => \%new } >>.
+C<skip_python>, C<skip_models>, C<resume>, C<verify> (passing C<< verify => 0 >>
+also sets C<< allow_unverified => 1 >> for C<release_binary> engines),
+C<progress>, C<retries>, C<retry_passes>, C<retry_wait>, C<backoff_base>,
+C<timeout>, C<archive_engines>, C<fail_fast>, C<quiet>, C<capture>, and
+C<trust_config>. Returns
+C<< { ok => $bool, exit_code => $rc, built => \@built, failed_env => \%fe, failed_models => \%fm, transfer => $pool_res, installed => \%new } >>.
 
 =head2 C<< $stm->verify( %opts ) >>
 
@@ -1001,9 +1269,11 @@ remote digests from C<< verify_sources => ['huggingface', 'theaidb'] >>.
 =item *
 
 B<Air-gapped offline mode> (C<< offline => 1 >>): Audits C<< $stm->models_dir >>
-against a local C<manifest> JSON file (default C<< <models_dir>/manifest.json >>)
-and optionally verifies its detached C<.sig> Ed25519 signature against
-C<public_key>.
+against a local C<manifest> JSON file (default C<< E<lt>models_dirE<gt>/manifest.json >>),
+verifying its detached C<.sig> Ed25519 signature against C<public_key> (or
+explicit C<sig_path>) when supplied. Supports C<< strict => 1 >> to fail on
+unlisted extra files in C<models_dir> and C<< allow_empty => 1 >> to permit
+zero-entry manifests.
 
 =back
 
@@ -1024,25 +1294,27 @@ permissive SPDX license allowlist by default. Accepts C<authors>, C<searches>,
 C<filters>, C<trending>, C<limit>, C<sort>, C<match>, C<exclude>,
 C<include_gated>, C<permissive_only>, C<licenses>, C<add_licenses>,
 C<api_license_filter>, C<inspect_files>, C<tier>, C<kind>, C<dry_run>, C<out>,
-and C<append> (comment-preserving YAML append under C<< <config>.lock >>).
+and C<append> (comment-preserving YAML append under C<< E<lt>configE<gt>.lock >>).
 
 =head2 C<< $stm->check_updates( %opts ) >>
 
 Compares remote repository file trees for selected C<tiers> / C<models> against
-local files on disk without hashing, returning
+local files on disk without hashing (checking ASCII non-negative integer remote
+sizes against non-symlink local sizes), returning
 C<< { updates => \@diffs, warnings => \@warns } >>.
 
 =head2 C<< $stm->run_model( $model_id, %opts ) >>
 
 Resolves and launches an installed model via its configured engine driver
 without invoking C</bin/sh> or C<cmd.exe>. Accepts C<quant>, C<host> (default
-C<'127.0.0.1'>), C<port> (default C<8080>), C<cli>, C<server>, C<dry_run>, and
+C<'127.0.0.1'>), C<port> (default C<8080>), C<cli>, C<server>, C<dry_run>,
+C<trust_config> (defaults to C<< $stm->trust_config >>), and
 C<< extra_args => \@argv >>.
 
 =head2 C<< $stm->export_launcher( $dest_path = undef, %opts ) >>
 
 Acquires C<.stm.base.lock> and generates a standalone mode-C<0755> core-Perl
-C<run_model.pl> script at C<$dest_path> (default C<< <base_dir>/run_model.pl >>)
+C<run_model.pl> script at C<$dest_path> (default C<< E<lt>base_dirE<gt>/run_model.pl >>)
 wired to resolved engine binaries and C<.installed_catalog.json>.
 
 =head2 C<< $stm->plan_remove( %opts ) >> and C<< $stm->remove( %opts ) >>
@@ -1059,8 +1331,8 @@ invalidates cached schema state when config changes.
 
 =head2 C<< $stm->base_lock_path() >> and C<< $stm->models_lock_path() >>
 
-Return the canonical lockfile paths C<< <base_dir>/.stm.base.lock >> and
-C<< <models_dir>/.stm.lock >>.
+Return the canonical lockfile paths C<< E<lt>base_dirE<gt>/.stm.base.lock >> and
+C<< E<lt>models_dirE<gt>/.stm.lock >>.
 
 =head1 CONCURRENCY, LOCKING & CRASH SAFETY
 
@@ -1068,17 +1340,44 @@ Mutating operations acquire non-blocking C<O_NOFOLLOW> + C<FD_CLOEXEC>
 C<flock()> advisory locks in sorted canonical path order via
 C<AI::SaveTheModels::Platform::with_locks> across C<.stm.lock> (models &
 ledger), C<.stm.base.lock> (engines & installed catalog), and
-C<< <config>.lock >> (YAML append/remove). Locks are PID-reentrant within the
-same process and are never unlinked on release.
+C<< E<lt>configE<gt>.lock >> (YAML append/remove). Locks are PID-reentrant
+within the same process and are never unlinked on release.
 
-Downloads stage into C<< <file>.part >> with two-round HTTP Range recovery,
-verify SHA256 incrementally (8 MiB/tick) in the supervisor loop, close handles
-prior to cross-platform C<atomic_replace>, and flush C<.verified_hashes.json>
-periodically and on C<SIGINT>/C<SIGTERM>/C<SIGHUP>/C<SIGBREAK>.
+Downloads stage into C<< E<lt>fileE<gt>.part >> with two-round HTTP Range
+recovery, verify SHA256 incrementally (8 MiB/tick) in the supervisor loop,
+close handles prior to cross-platform C<atomic_replace>, and flush
+C<.verified_hashes.json> periodically and on
+C<SIGINT>/C<SIGTERM>/C<SIGHUP>/C<SIGBREAK>.
 
 =head1 SECURITY INVARIANTS
 
 =over 4
+
+=item *
+
+B<Default-deny untrusted config guardrails (C<SEC-03>):> C<trust_config>
+defaults to C<0>, blocking sensitive C<engines[].env> overrides, unsafe
+CMake/Cargo/Make flags, non-standard URL/VCS/local-path pip specs, and
+C<system_tool> / path-qualified / out-of-tree C<Generic> binaries unless opted
+in via C<< trust_config => 1 >> or C<--trust-config>.
+
+=item *
+
+B<Safe dynamic module loading (C<SEC-04>):> C<doctor()> probes optional CPAN
+and C<Alien::*> modules via block C<eval { require $file; 1 }> rather than
+string C<eval>.
+
+=item *
+
+B<Anchored cache directory (C<SEC-05>):> Relative C<sources.theaidb.cache_dir>
+paths are anchored under user-owned C<base_dir> rather than CWD to prevent
+local cache poisoning.
+
+=item *
+
+B<Strict ASCII integer sizes (C<SEC-16>):> C<measure_size()> and
+C<check_updates()> accept only ASCII non-negative integers (C<\A[0-9]+\z>)
+when summing or comparing remote file sizes.
 
 =item *
 
@@ -1102,6 +1401,96 @@ B<Filesystem & symlink hardening:> Path traversal (C<..>), reserved engine IDs
 
 B<Loopback server defaults:> Inference servers bind to C<127.0.0.1:8080> unless
 overridden via validated C<HOST>/C<PORT> or C<--host>/C<--port>.
+
+=back
+
+=head1 DIAGNOSTICS
+
+Error strings from engine builds, model resolution, and update checks are
+sanitized via L<AI::SaveTheModels::Security/sanitize_print> before being
+stored in C<failed_env>, C<failed_models>, C<errors>, or C<warnings>.
+
+=over 4
+
+=item C<ERROR: Engine build failed (--fail-fast) for 'E<lt>idE<gt>': ...>
+
+Thrown by C<build_engines()> / C<pull()> when C<< fail_fast => 1 >> and an
+engine build or install fails.
+
+=item C<ERROR: Model resolution failed (--fail-fast) for 'E<lt>idE<gt>': ...>
+
+Thrown by C<pull()> when C<< fail_fast => 1 >> and a source fails to resolve
+a model's file list.
+
+=item C<ERROR: Unknown model 'E<lt>idE<gt>' in configuration.>
+
+Thrown by C<run_model()> when C<$model_id> is absent from C<ai_config.yaml>.
+
+=item C<ERROR: Model 'E<lt>idE<gt>' is not installed in catalog or 'E<lt>dirE<gt>'.>
+
+Thrown by C<run_model()> when neither C<.installed_catalog.json> nor
+C<< E<lt>models_dirE<gt>/E<lt>idE<gt> >> exists.
+
+=back
+
+=head1 CONFIGURATION AND ENVIRONMENT
+
+Configuration is loaded from C<config_file> (default C<ai_config.yaml>) in
+either v1 (C<infra:> + C<python:>) or v2 (C<schema_version: 2>, C<engines:>)
+YAML format. Optional environment variables: C<HF_TOKEN> (scoped strictly to
+C<https://huggingface.co>), C<HOST>/C<PORT> (server bind defaults), and
+C<CUDA_VISIBLE_DEVICES>, C<GGML_VK_VISIBLE_DEVICES>, C<HIP_VISIBLE_DEVICES>.
+
+=head1 DEPENDENCIES
+
+=over 4
+
+=item *
+
+Perl 5.36 or later (C<use v5.36;>).
+
+=item *
+
+Core modules: L<File::Basename>, L<File::Spec>.
+
+=item *
+
+CPAN modules: L<Feature::Compat::Try>, L<Moo>, L<Types::Standard> (plus
+transitive runtime dependencies such as L<YAML::PP>, L<CryptX>, L<HTTP::Tiny>,
+L<IPC::Run3>, and L<Proc::Background> in collaborator modules).
+
+=item *
+
+Distribution modules: L<AI::SaveTheModels::Catalog::Installed>,
+L<AI::SaveTheModels::Config::Loader>, L<AI::SaveTheModels::Config::Profiles>,
+L<AI::SaveTheModels::Engine::Registry>, L<AI::SaveTheModels::HTTP>,
+L<AI::SaveTheModels::Integrity::Auditor>,
+L<AI::SaveTheModels::Integrity::License>,
+L<AI::SaveTheModels::Integrity::Manifest>, L<AI::SaveTheModels::Platform>,
+L<AI::SaveTheModels::Remover>, L<AI::SaveTheModels::Security>,
+L<AI::SaveTheModels::Source::Registry>, L<AI::SaveTheModels::Transfer::Pool>.
+
+=back
+
+=head1 INCOMPATIBILITIES
+
+None reported. Physical GPU binary execution has been tested primarily on Linux
+(CUDA/Vulkan); Windows, macOS, and BSD portability relies on cross-platform
+shims in L<AI::SaveTheModels::Platform> and automated tests.
+
+=head1 BUGS AND LIMITATIONS
+
+=over 4
+
+=item *
+
+C<measure_size()> and C<check_updates()> report files lacking a remote ASCII
+byte size as C<unknown> rather than downloading them to measure length.
+
+=item *
+
+When C<build_engines()> or C<pull()> runs without C<fail_fast>, failed engines
+return exit code C<1> even when weight downloads succeed cleanly.
 
 =back
 
@@ -1139,15 +1528,18 @@ L<https://theaidb.org>.
 
 Christos Argyropoulos <chrisarg@cpan.org>
 
-=head1 LICENSE AND COPYRIGHT
+=head1 LICENCE AND COPYRIGHT
 
 Copyright 2026 Christos Argyropoulos.
 
-Licensed under the Apache License, Version 2.0 (the "License");
-you may not use this file except in compliance with the License.
-You may obtain a copy of the License at
-L<http://www.apache.org/licenses/LICENSE-2.0>.
+Licensed under the Apache License, Version 2.0 (the "License"); you may not
+use this file except in compliance with the License. You may obtain a copy of
+the License at L<http://www.apache.org/licenses/LICENSE-2.0>.
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS, WITHOUT
+WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. See the
+License for the specific language governing permissions and limitations under
+the License.
 
 =cut
-
-1;

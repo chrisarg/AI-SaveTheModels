@@ -374,6 +374,7 @@ Run `stm --help` or `stm <subcommand> --help` (or `--man`) at any time to view b
 | `--dir PATH` | `~/local-ai` | Base installation directory (`$HOME/local-ai` on POSIX, `%USERPROFILE%\local-ai` on Windows) for engines, Python `venv`, `archives/`, `.installed_catalog.json`, and `run_model.pl`. |
 | `--models-dir PATH` | `<--dir>/models` | Directory where downloaded model weights and `.verified_hashes.json` live (separate from `--dir` so engines can sit on NVMe while multi-TB weights live on NAS/RAID/HDD). |
 | `--timeout SEC` | `120` | Network stall/request timeout in seconds (API calls clamp to `30`s when `> 60`s; download stall timeout clamps minimum `10`s). |
+| `--trust-config` | off | Opt in to config-defined build script flags, sensitive `engines[].env` overrides, URL/VCS/local-path pip specs, and `system_tool` / path-qualified / out-of-tree `Generic` binaries (default-deny). |
 | `--quiet` | off | Suppress non-essential progress and status messages. |
 | `-h`, `--help`, `--man` | off | Display short usage, full help, or manual page. |
 
@@ -432,6 +433,7 @@ Run `stm --help` or `stm <subcommand> --help` (or `--man`) at any time to view b
 | `--skip-python` | off | Skip `python_venv` virtual environment provisioning. |
 | `--jobs N` | auto-detected cores (fallback `4`) | Parallel compilation threads (`cmake --build -j N` / `cargo` / `make -j N`), detected via `NUMBER_OF_PROCESSORS`, `nproc`, `getconf`, or `sysctl`. |
 | `--resume` | off | Skip engines that already have `.build_ok` / `.venv_ok` completion stamps. |
+| `--verify` / `--no-verify` | `--verify` (on) | Require a pinned 64-hex `sha256` digest in `ai_config.yaml` for `release_binary` engines; pass `--no-verify` to explicitly allow unverified release artifacts. |
 | `--archive` | off | Archive engine git source tarballs or release binaries into `<--dir>/archives/` with SHA256 entries in `engines_manifest.json`. |
 | `--fail-fast` | off | Abort immediately on the first failed engine instead of attempting remaining engines. |
 
@@ -465,7 +467,8 @@ Run `stm --help` or `stm <subcommand> --help` (or `--man`) at any time to view b
 | :--- | :--- | :--- |
 | `--offline` | off | Air-gapped mode: verify `--models-dir` strictly against a local exported manifest JSON without network access. |
 | `--manifest FILE` | `<--models-dir>/manifest.json` | Local manifest JSON path used when `--offline` is active. |
-| `--public-key KEY` | *(optional)* | Ed25519 public key (`.pub.pem` file, PEM string, base64, or hex) used to cryptographically verify `<manifest>.sig` before trusting the offline manifest. |
+| `--public-key KEY` | *(optional)* | Ed25519 public key (`.pub.pem` file, PEM string, base64, or hex) used to cryptographically verify `<manifest>.sig` before trusting the offline manifest. When omitted and an adjacent `<manifest>.sig` file exists, a warning is emitted noting the signature was not verified. |
+| `--strict` | off | Fail offline audit if unlisted extra files exist in `--models-dir` (when off, unlisted files are reported without failing). |
 | `--source LIST` | `defaults.verify_sources` (`huggingface`) | Comma-separated online sources for cross-verification (e.g., `huggingface,theaidb`). |
 | `--tiers LIST` | `all` | Comma-separated model tiers to audit online. |
 | `--models LIST` | *(empty)* | Comma-separated specific model IDs to audit online (overrides `--tiers`). |
@@ -713,9 +716,10 @@ use v5.36;
 use AI::SaveTheModels;
 
 my $stm = AI::SaveTheModels->new(
-    config_file => 'ai_config.yaml',
-    base_dir    => "$ENV{HOME}/local-ai",
-    models_dir  => '/mnt/storage/ai-models',
+    config_file  => 'ai_config.yaml',
+    base_dir     => "$ENV{HOME}/local-ai",
+    models_dir   => '/mnt/storage/ai-models',
+    trust_config => 0,    # default-deny; set => 1 only for trusted configs
 );
 
 my $diag = $stm->doctor;
@@ -747,11 +751,13 @@ my $rm   = $stm->remove( plan => $plan );
 
 ## 7. Security Invariants
 
-1. **Zero Shell Execution:** All external commands execute via list-form `IPC::Run3`, `Proc::Background`, or indirect-object `exec { $exe } $exe, @args`; `.bat`/`.cmd` shims are rejected on Windows so metacharacters like `&` in URLs can never trigger `cmd.exe` splitting.
-2. **HTTPS-Only & Scoped Credentials:** Non-HTTPS URLs and redirect downgrades are rejected (`--proto =https --proto-redir =https`); `HF_TOKEN` is scoped exclusively to `https://huggingface.co` via mode-`0600` temporary `curl -K` files (unlinked immediately on exit/signal) and stripped across cross-domain redirects.
-3. **Filesystem & Symlink Hardening:** Path traversal (`..`), drive-letter injection, leading `-` option injection, reserved engine/venv names (`models`, `archives`), and symlink targets or intermediate symlink hops are refused; state/config writes use `O_EXCL` sibling temp files + atomic replacement.
-4. **Sanitized Output & YAML Excision/Append:** Untrusted remote terminal strings strip control/ANSI escape bytes, remote SPDX license tokens match `^[a-z0-9.+_-]+$`, and `stm rm --from-config` verifies semantic equivalence of all surviving entries before atomic replacement.
-5. **Loopback Server Defaults:** Local inference servers bind to `127.0.0.1:8080` by default with validated `HOST` and `PORT` (`1`–`65535`).
+1. **Zero Shell Execution & CWD-Free Tool Resolution (`SEC-02`):** All external commands execute via list-form `IPC::Run3`, `Proc::Background`, or indirect-object `exec { $exe } $exe, @args`. `PATH` lookup ignores `.` and relative entries, and Windows `.bat`/`.cmd` shims (including trailing spaces/dots) are rejected so metacharacters can never trigger `cmd.exe` splitting.
+2. **Default-Deny Untrusted Config Guardrails (`SEC-03`):** Unless `--trust-config` (or `trust_config => 1`) is explicitly set, `stm` blocks sensitive `engines[].env` overrides (`LD_*`, `DYLD_*`, `PATH`, `PERL*`, `PYTHON*`, `GIT_*`, `RUSTC*`, `CARGO_*`, `CMAKE_*`, `MAKE*`, `SSL_*`, `CURL_*`, proxies, `SHELL`, `BASH_ENV`, `ENV`, `IFS`), unsafe CMake/Cargo/Make flags, non-standard URL/VCS/local-path pip specs, and `system_tool` / path-qualified / out-of-tree `Generic` binaries. `git_sync` pins `-c protocol.allow=https`, verifies existing `origin` matches the configured repo, and terminates `git checkout --force <rev> --`.
+3. **Supply-Chain & Archive Verification (`SEC-01`, `SEC-04`, `SEC-05`, `SEC-08`):** `release_binary` engines require a pinned 64-hex `sha256` digest by default (`--no-verify` overrides), strip `?query` and `#fragment` from `release_url`, and extract tarballs via streaming `Archive::Tar->iter` quotas (`10,000` files, `1 GiB`/entry, `4 GiB` total) rejecting links, FIFOs, devices, and sockets. Dynamic module loading is restricted strictly to `Alien::*` (no string `eval`), and relative `sources.theaidb.cache_dir` paths are anchored under user-owned `base_dir` where cached `verified_export.json` is trusted only when Ed25519 `.sig` verification succeeds (mode `0600`).
+4. **HTTPS-Only, Scoped Credentials & Bounded HTTP (`SEC-09`, `SEC-17`):** Non-HTTPS URLs and downgrade redirects are rejected; RFC 3986 protocol-relative `//host/...` redirects resolve to `https://host/...` (rejecting `///...`), buffered non-streaming responses cap at `64 MiB`, deterministic `599` TLS/symlink/size errors are surfaced without retry, and `HF_TOKEN` (rejecting ASCII control bytes `[\x00-\x1f\x7f]`) is scoped exclusively to `https://huggingface.co` via mode-`0600` (`fchmod`) temporary `curl -K` files stripped across cross-domain redirects.
+5. **Filesystem, Symlink & Deletion Hardening (`SEC-06`, `SEC-07`, `SEC-10`, `SEC-11`, `SEC-14`):** `Config::Profiles::share_dir` never falls back to CWD `./share`. Cross-platform checks reject `..` traversal, drive-letter injection, leading `-` option injection, reserved engine/venv names (`models`, `archives`), NTFS ADS colons (`:`), Win32 reserved device names (`CON`, `PRN`, `AUX`, `NUL`, `CONIN$`, `CONOUT$`, `COM1`–`9`, `LPT1`–`9`, superscript `¹²³`), trailing dots/spaces, and case-folded destination collisions. Atomic `O_NOFOLLOW` / `fchmod` opens protect state/staging files, and `Remover` uses single-pass anchored `lstat`-before-action deletion with POSIX `(dev, ino)` checks prior to `rmdir`.
+6. **Manifest Integrity, Flag Isolation & Input Bounds (`SEC-12`, `SEC-13`, `SEC-15`, `SEC-16`, `SEC-18`):** Single-read manifest verification rejects symlink key/sig files, rejects empty `files: []` manifests unless `allow_empty => 1`, warns on unverified adjacent `.sig` files, and fails on unlisted files under `--strict`. `parse_model_flags` fails closed on unbalanced quotes and blocks `--host`/`--port` injection in catalog flags for server engines. Terminal output strips C0, C1 (`U+0080`–`U+009F`), and Unicode Bidi override/isolate characters; numeric ports/sizes accept ASCII `[0-9]` only and reject `NaN`/`Inf` (`FiniteNonNegNum`). `Config::Loader` enforces a `16 MiB` YAML size cap, `cyclic_refs => 'fatal'`, `duplicate_keys => 0`, depth `64`, and a `100,000`-node DAG expansion budget.
+7. **Loopback Server Defaults:** Local inference servers bind to `127.0.0.1:8080` by default with validated `HOST` and `PORT` (`1`–`65535`).
 
 ---
 
