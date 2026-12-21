@@ -10,7 +10,7 @@ use File::Spec;
 
 use AI::SaveTheModels::Builder::Command qw(run_cmd);
 use AI::SaveTheModels::Platform qw(find_tool is_exe is_win);
-use AI::SaveTheModels::Security qw(assert_https_url assert_safe_arg atomic_write_raw);
+use AI::SaveTheModels::Security qw(assert_https_url assert_safe_arg atomic_write_raw sanitize_print);
 
 with 'AI::SaveTheModels::Role::Builder';
 
@@ -33,11 +33,26 @@ sub is_built ( $self, $spec, $base_dir ) {
           && is_exe( $self->venv_python( $spec, $base_dir ) ) ) ? 1 : 0;
 }
 
-sub _validate_pkgs (@pkgs) {
+# Security invariant (SEC-03): Enforce standard PEP 508 distribution names/extras/version
+# specifiers by default, blocking URL/VCS/local-path pip specs unless --trust-config is set.
+my $PEP508_STD_RE =
+  qr/\A[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?(?:\[[A-Za-z0-9,._-]+\])?(?:(?:===|==|~=|!=|<=|>=|<|>)[A-Za-z0-9.*+!_,<>=-]+)?\z/a;
+
+sub _validate_pkg_list ( $pkgs_ref, %opts ) {
+    my @pkgs = @{ $pkgs_ref // [] };
     for my $p (@pkgs) {
         assert_safe_arg( $p, 'python package spec' );
+        if ( !$opts{trust_config} && $p !~ $PEP508_STD_RE ) {
+            die "ERROR: Refusing non-standard Python package spec '"
+              . sanitize_print($p)
+              . "' (URL, VCS, or local path specs require --trust-config).\n";
+        }
     }
     return @pkgs;
+}
+
+sub _validate_pkgs (@pkgs) {
+    return _validate_pkg_list( \@pkgs, trust_config => 0 );
 }
 
 sub install ( $self, $spec, $base_dir, %opts ) {
@@ -45,6 +60,9 @@ sub install ( $self, $spec, $base_dir, %opts ) {
 
     return { ok => 1, skipped => 1, id => $spec->id, venv_dir => $vdir }
       if $opts{resume} && $self->is_built( $spec, $base_dir );
+
+    my @torch = _validate_pkg_list( $spec->torch_pkgs, trust_config => $opts{trust_config} );
+    my @extra = _validate_pkg_list( $spec->extra_pkgs, trust_config => $opts{trust_config} );
 
     my $use_uv = $spec->use_uv && find_tool('uv');
     my $vpy    = $self->venv_python( $spec, $base_dir );
@@ -63,8 +81,6 @@ sub install ( $self, $spec, $base_dir, %opts ) {
     }
 
     my $retries = $opts{retries} // 3;
-    my @torch   = _validate_pkgs( @{ $spec->torch_pkgs } );
-    my @extra   = _validate_pkgs( @{ $spec->extra_pkgs } );
 
     if (@torch) {
         my @cmd = $use_uv

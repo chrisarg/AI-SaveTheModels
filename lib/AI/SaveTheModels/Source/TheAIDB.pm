@@ -10,14 +10,15 @@ use Crypt::PK::Ed25519;
 use Feature::Compat::Try;
 use File::Spec;
 use JSON::MaybeXS qw(decode_json);
-use MIME::Base64 qw(decode_base64);
+use MIME::Base64 qw(decode_base64 encode_base64);
 use Path::Tiny qw(path);
-use Types::Standard qw(HashRef InstanceOf Maybe Str);
+use Types::Standard qw(Bool HashRef InstanceOf Maybe Str);
 
 use AI::SaveTheModels::HTTP;
 use AI::SaveTheModels::Integrity::License;
 use AI::SaveTheModels::Security qw(
   assert_https_url
+  assert_not_symlink
   atomic_write_raw
   compile_regex
   make_id
@@ -25,6 +26,7 @@ use AI::SaveTheModels::Security qw(
   safe_name
   safe_repo
   sanitize_print
+  sysopen_nosymlink_ro
   uri_escape_path
   url_encode
 );
@@ -53,6 +55,14 @@ has cache_dir => (
     is      => 'ro',
     isa     => Maybe [Str],
     default => sub { undef },
+);
+
+# Security invariant (SEC-05): Refuse unsigned local verified_export.json caches by
+# default unless Ed25519 signature verification succeeds or caller opts in explicitly.
+has trust_unsigned_cache => (
+    is      => 'ro',
+    isa     => Bool,
+    default => sub { 0 },
 );
 
 has _manifest_cache => (
@@ -143,15 +153,26 @@ sub _normalize_manifest_files ( $self, $repo_id, $raw ) {
                 $url = "https://huggingface.co/$repo_id/resolve/main/" . uri_escape_path($p);
             }
         }
+        # Security invariant (SEC-16): Normalize remote file size strictly to ASCII non-negative int.
+        my $raw_sz = $f->{size};
+        my $sz     = ( defined($raw_sz) && !ref($raw_sz) && $raw_sz =~ /\A[0-9]+\z/ ) ? ( $raw_sz + 0 ) : undef;
         push @files, {
             path   => $p,
-            size   => $f->{size},
+            size   => $sz,
             sha256 => $sha,
             sha1   => lc( $f->{sha1} // '' ),
             url    => $url,
         };
     }
     return \@files;
+}
+
+sub _slurp_nosymlink ($file_path) {
+    my $fh = sysopen_nosymlink_ro($file_path);
+    local $/;
+    my $raw = <$fh>;
+    close $fh;
+    return $raw;
 }
 
 sub fetch_file_manifest ( $self, $repo_id ) {
@@ -163,16 +184,37 @@ sub fetch_file_manifest ( $self, $repo_id ) {
       if exists $self->_manifest_cache->{$key};
 
     # 1. Check verified local offline export cache if available
-    if ( defined $self->cache_dir && -d $self->cache_dir ) {
+    # Security invariant (SEC-05): Refuse symlink cache_dir and require a valid Ed25519
+    # .sig verification (unless trust_unsigned_cache is explicitly enabled) before trusting cache.
+    if ( defined $self->cache_dir && !-l $self->cache_dir && -d $self->cache_dir ) {
         my $cache_file = path( $self->cache_dir )->child('verified_export.json');
+        my $sig_file   = path( $self->cache_dir )->child('verified_export.json.sig');
         if ( $cache_file->is_file && !-l "$cache_file" ) {
-            my $cached = eval { decode_json( $cache_file->slurp_raw ) };
-            if ( ref($cached) eq 'HASH' && ref( $cached->{repos} ) eq 'HASH' ) {
-                my $entry = $cached->{repos}{$repo_id} // $cached->{repos}{$key};
-                if ( ref($entry) eq 'HASH' && ref( $entry->{files} ) eq 'ARRAY' ) {
-                    my $norm = $self->_normalize_manifest_files( $repo_id, $entry );
-                    $self->_manifest_cache->{$key} = $norm;
-                    return $norm;
+            my $raw_export = eval { _slurp_nosymlink("$cache_file") };
+            my $cache_ok   = 0;
+            if ( defined $raw_export && length $raw_export ) {
+                if ( defined( $self->public_key ) && length( $self->public_key ) ) {
+                    if ( $sig_file->is_file && !-l "$sig_file" ) {
+                        my $raw_sig = eval { _slurp_nosymlink("$sig_file") };
+                        $cache_ok =
+                          ( defined $raw_sig && eval { $self->verify_signed_export( $raw_export, $raw_sig ) } )
+                          ? 1
+                          : 0;
+                    }
+                }
+                elsif ( $self->trust_unsigned_cache ) {
+                    $cache_ok = 1;
+                }
+            }
+            if ($cache_ok) {
+                my $cached = eval { decode_json($raw_export) };
+                if ( ref($cached) eq 'HASH' && ref( $cached->{repos} ) eq 'HASH' ) {
+                    my $entry = $cached->{repos}{$repo_id} // $cached->{repos}{$key};
+                    if ( ref($entry) eq 'HASH' && ref( $entry->{files} ) eq 'ARRAY' ) {
+                        my $norm = $self->_normalize_manifest_files( $repo_id, $entry );
+                        $self->_manifest_cache->{$key} = $norm;
+                        return $norm;
+                    }
                 }
             }
         }
@@ -276,8 +318,14 @@ sub ingest_signed_export ( $self, %opts ) {
 
     my $cdir = $opts{cache_dir} // $self->cache_dir;
     if ( defined $cdir && length $cdir ) {
-        my $dest = File::Spec->catfile( $cdir, 'verified_export.json' );
-        atomic_write_raw( $dest, $payload );
+        # Security invariant (SEC-05): Refuse symlink cache_dir and persist detached
+        # Ed25519 signature alongside verified_export.json with mode 0600.
+        assert_not_symlink($cdir);
+        my $dest     = File::Spec->catfile( $cdir, 'verified_export.json' );
+        my $sig_dest = File::Spec->catfile( $cdir, 'verified_export.json.sig' );
+        my $sig_b64  = encode_base64( _decode_signature($signature), '' ) . "\n";
+        atomic_write_raw( $dest,     $payload, mode => oct('0600') );
+        atomic_write_raw( $sig_dest, $sig_b64, mode => oct('0600') );
     }
 
     return $decoded;
@@ -375,7 +423,7 @@ sub discover ( $self, %opts ) {
             }
             catch ($e) {
                 chomp $e;
-                push @warnings, "theaidb search '$term' failed: $e";
+                push @warnings, "theaidb search '" . sanitize_print($term) . "' failed: " . sanitize_print($e);
             }
         }
     }
@@ -388,7 +436,7 @@ sub discover ( $self, %opts ) {
             }
             catch ($e) {
                 chomp $e;
-                push @warnings, "theaidb author '$author' failed: $e";
+                push @warnings, "theaidb author '" . sanitize_print($author) . "' failed: " . sanitize_print($e);
             }
         }
     }
@@ -400,7 +448,7 @@ sub discover ( $self, %opts ) {
         }
         catch ($e) {
             chomp $e;
-            push @warnings, "theaidb trending failed: $e";
+            push @warnings, "theaidb trending failed: " . sanitize_print($e);
         }
     }
     else {
@@ -411,7 +459,7 @@ sub discover ( $self, %opts ) {
         }
         catch ($e) {
             chomp $e;
-            push @warnings, "theaidb repos failed: $e";
+            push @warnings, "theaidb repos failed: " . sanitize_print($e);
         }
     }
 
@@ -461,7 +509,9 @@ sub discover ( $self, %opts ) {
         $id = "$base_id-" . $suffix++ while $known_ids->{$id};
         $known_ids->{$id} = 1;
 
-        my %entry = (
+        my $fc_raw = $item->{file_count};
+        my $tb_raw = $item->{total_bytes} // $item->{size_bytes};
+        my %entry  = (
             id            => $id,
             tier          => $tier,
             kind          => $kind,
@@ -469,8 +519,8 @@ sub discover ( $self, %opts ) {
             repo          => $repo,
             license       => $lic,
             last_modified => sanitize_print( $item->{updated_at} // $item->{lastModified} // 'unknown' ),
-            file_count    => int( $item->{file_count}  // 0 ),
-            total_bytes   => int( $item->{total_bytes} // $item->{size_bytes} // 0 ),
+            file_count    => ( defined($fc_raw) && !ref($fc_raw) && $fc_raw =~ /\A[0-9]+\z/ ) ? ( $fc_raw + 0 ) : 0,
+            total_bytes   => ( defined($tb_raw) && !ref($tb_raw) && $tb_raw =~ /\A[0-9]+\z/ ) ? ( $tb_raw + 0 ) : 0,
         );
         if ( $kind eq 'hf_gguf' ) {
             $entry{default_quant} = '(?i)(?:UD-Q4_K_XL|Q4_K_M).*\.gguf$';

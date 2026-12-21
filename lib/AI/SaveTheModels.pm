@@ -68,6 +68,14 @@ has quiet => (
     default => sub { 0 },
 );
 
+# Security invariant (SEC-03): Default-deny risky config-driven build flags,
+# loader/wrapper env vars, URL pip specs, and external Generic binaries unless opted in.
+has trust_config => (
+    is      => 'ro',
+    isa     => Bool,
+    default => sub { 0 },
+);
+
 has schema => (
     is      => 'lazy',
     isa     => InstanceOf ['AI::SaveTheModels::Config::Schema'],
@@ -121,10 +129,24 @@ sub _build_http ($self) {
 }
 
 sub _build_sources ($self) {
-    my $sc = eval { $self->schema->sources } // {};
+    my $orig = eval { $self->schema->sources } // {};
+    my %sc;
+    for my $k ( keys %$orig ) {
+        my $v = $orig->{$k};
+        $sc{$k} = ref($v) eq 'HASH' ? {%$v} : $v;
+    }
+    # Security invariant (SEC-05): Anchor relative theaidb.cache_dir under user-owned
+    # base_dir rather than untrusted CWD to prevent local cache poisoning.
+    if (   ref( $sc{theaidb} ) eq 'HASH'
+        && defined( $sc{theaidb}{cache_dir} )
+        && length( $sc{theaidb}{cache_dir} )
+        && !File::Spec->file_name_is_absolute( $sc{theaidb}{cache_dir} ) )
+    {
+        $sc{theaidb}{cache_dir} = File::Spec->catdir( $self->base_dir, $sc{theaidb}{cache_dir} );
+    }
     return AI::SaveTheModels::Source::Registry->new(
         http           => $self->http,
-        sources_config => $sc,
+        sources_config => \%sc,
     );
 }
 
@@ -179,16 +201,20 @@ sub doctor ($self) {
     my $hints = install_hints($os);
     my $gpus  = detect_gpu_sdks();
 
+    # Security invariant (SEC-04): Load optional CPAN/Alien modules via block eval
+    # and require path instead of string eval.
     my %cpan_recommended;
     for my $m (qw(Term::ReadKey Cpanel::JSON::XS)) {
+        ( my $f = "$m.pm" ) =~ s{::}{/}g;
         local $@;
-        $cpan_recommended{$m} = eval "require $m; 1" ? 1 : 0;
+        $cpan_recommended{$m} = eval { require $f; 1 } ? 1 : 0;
     }
 
     my %aliens;
     for my $m (qw(Alien::curl Alien::cmake3 Alien::gmake)) {
+        ( my $f = "$m.pm" ) =~ s{::}{/}g;
         local $@;
-        my $ok = eval "require $m; 1" ? 1 : 0;
+        my $ok = eval { require $f; 1 } ? 1 : 0;
         $aliens{$m} = {
             installed => $ok,
             bin_dir   => ( $ok && $m->can('bin_dir') ) ? [ eval { $m->bin_dir } ] : [],
@@ -265,7 +291,8 @@ sub measure_size ( $self, %opts ) {
             my $bytes = 0;
             my $unk   = 0;
             for my $f (@$files) {
-                if ( defined $f->{size} ) {
+                # Security invariant (SEC-16): Accept only ASCII non-negative integer sizes.
+                if ( defined $f->{size} && !ref( $f->{size} ) && $f->{size} =~ /\A[0-9]+\z/ ) {
                     $bytes += $f->{size};
                 }
                 else {
@@ -323,11 +350,13 @@ sub build_engines ( $self, %opts ) {
                     my $res = $self->engines->install_engine(
                         $e,
                         $self->base_dir,
-                        resume          => ( $opts{resume}          ? 1 : 0 ),
-                        jobs            => $opts{jobs},
-                        retries         => $opts{retries},
-                        archive_engines => ( $opts{archive_engines} ? 1 : 0 ),
-                        capture         => ( $opts{capture} // 0 ),
+                        resume           => ( $opts{resume}          ? 1 : 0 ),
+                        jobs             => $opts{jobs},
+                        retries          => $opts{retries},
+                        archive_engines  => ( $opts{archive_engines} ? 1 : 0 ),
+                        capture          => ( $opts{capture} // 0 ),
+                        trust_config     => ( exists $opts{trust_config} ? $opts{trust_config} : $self->trust_config ) ? 1 : 0,
+                        allow_unverified => ( $opts{allow_unverified} ? 1 : 0 ),
                     );
                     push @built, $res;
                 }
@@ -367,14 +396,16 @@ sub pull ( $self, %opts ) {
 
     # Stage 1 & 2: Engine & Python provisioning (non-fatal by default unless --fail-fast)
     my $build_res = $self->build_engines(
-        skip_build      => $skip_build,
-        skip_python     => $skip_python,
-        resume          => $opts{resume},
-        jobs            => $opts{jobs},
-        retries         => $opts{retries},
-        archive_engines => $opts{archive_engines},
-        fail_fast       => $fail_fast,
-        capture         => $opts{capture},
+        skip_build       => $skip_build,
+        skip_python      => $skip_python,
+        resume           => $opts{resume},
+        jobs             => $opts{jobs},
+        retries          => $opts{retries},
+        archive_engines  => $opts{archive_engines},
+        fail_fast        => $fail_fast,
+        capture          => $opts{capture},
+        trust_config     => ( exists $opts{trust_config} ? $opts{trust_config} : $self->trust_config ) ? 1 : 0,
+        allow_unverified => ( exists $opts{verify} && !$opts{verify} ? 1 : 0 ),
     );
     my %failed_env = %{ $build_res->{failed_env} };
 
@@ -485,8 +516,10 @@ sub verify ( $self, %opts ) {
         return $auditor->audit_offline(
             $self->models_dir,
             $manifest,
-            ( defined $opts{public_key} ? ( public_key => $opts{public_key} ) : () ),
-            ( defined $opts{sig_path}   ? ( sig_path   => $opts{sig_path} )   : () ),
+            ( defined $opts{public_key}  ? ( public_key  => $opts{public_key} )  : () ),
+            ( defined $opts{sig_path}    ? ( sig_path    => $opts{sig_path} )    : () ),
+            ( exists $opts{strict}       ? ( strict      => $opts{strict} )      : () ),
+            ( exists $opts{allow_empty}  ? ( allow_empty => $opts{allow_empty} ) : () ),
         );
     }
 
@@ -585,7 +618,11 @@ sub check_updates ( $self, %opts ) {
             if ( !defined $local_sz ) {
                 push @changed, { rel_path => $f->{rel_path}, reason => 'not downloaded locally' };
             }
-            elsif ( defined $f->{size} && $local_sz != $f->{size} ) {
+            elsif ( defined $f->{size}
+                && !ref( $f->{size} )
+                && $f->{size} =~ /\A[0-9]+\z/
+                && $local_sz != $f->{size} )
+            {
                 push @changed, {
                     rel_path    => $f->{rel_path},
                     reason      => "size differs (local=$local_sz remote=$f->{size})",
@@ -643,6 +680,7 @@ sub run_model ( $self, $model_id, %opts ) {
         $model_spec,
         $entry,
         $self->base_dir,
+        trust_config => ( exists $opts{trust_config} ? $opts{trust_config} : $self->trust_config ) ? 1 : 0,
         %opts,
     );
 

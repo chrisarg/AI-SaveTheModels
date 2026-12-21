@@ -9,7 +9,8 @@ use v5.36;
 use AI::SaveTheModels::CLI;
 
 my $rc = AI::SaveTheModels::CLI->new_with_options->run;
-exit( defined($rc) && $rc =~ /\A\d+\z/ ? int($rc) : 0 );
+# Security invariant (SEC-16): Match strictly ASCII digits [0-9] for exit codes.
+exit( defined($rc) && $rc =~ /\A[0-9]+\z/ ? int($rc) : 0 );
 
 __END__
 

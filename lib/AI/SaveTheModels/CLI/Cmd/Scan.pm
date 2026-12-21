@@ -8,6 +8,8 @@ use v5.36;
 use Moo;
 use CLI::Osprey desc => 'Discover new permissively licensed models from Hugging Face or theaidb.org';
 
+use AI::SaveTheModels::Security qw(sanitize_print);
+
 with 'AI::SaveTheModels::CLI::Role::CommonOpts';
 
 option source => (
@@ -170,13 +172,17 @@ sub run ($self) {
         append             => $self->append ? 1 : 0,
     );
 
+    # Security invariant (SEC-15): Sanitize remote discovery warnings and metadata before terminal output.
     for my $w ( @{ $res->{warnings} } ) {
-        warn "WARN: $w\n";
+        warn "WARN: " . sanitize_print($w) . "\n";
     }
 
     for my $c ( @{ $res->{candidates} } ) {
         printf "  [NEW %-11s] %-42s (lic: %-12s src: %s)\n",
-          $c->{kind}, $c->{repo}, $c->{license}, $c->{source};
+          sanitize_print( $c->{kind} ),
+          sanitize_print( $c->{repo} ),
+          sanitize_print( $c->{license} ),
+          sanitize_print( $c->{source} );
     }
 
     my $st = $res->{stats};

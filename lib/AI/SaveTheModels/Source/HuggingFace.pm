@@ -75,9 +75,12 @@ sub list_files_recursive ( $self, $repo, $rev = 'main' ) {
         my $lfs = ref( $entry->{lfs} ) eq 'HASH' ? $entry->{lfs} : {};
         my $oid = lc( $lfs->{oid} // '' );
         $oid = '' unless $oid =~ /\A[0-9a-f]{64}\z/;
+        my $raw_sz = $lfs->{size} // $entry->{size};
+        # Security invariant (SEC-16): Normalize remote file size strictly to ASCII non-negative int.
+        my $sz = ( defined($raw_sz) && !ref($raw_sz) && $raw_sz =~ /\A[0-9]+\z/ ) ? ( $raw_sz + 0 ) : undef;
         push @files, {
             path   => $entry->{path} // '',
-            size   => $lfs->{size}   // $entry->{size},
+            size   => $sz,
             sha256 => $oid,
         };
     }
@@ -106,7 +109,7 @@ sub remote_url_size ( $self, $url ) {
     return unless $res && $res->{success};
     my $cl = $res->{headers}{'content-length'};
     $cl = $cl->[-1] if ref($cl) eq 'ARRAY';
-    return ( defined $cl && $cl =~ /\A(\d+)\z/ ) ? ( $1 + 0 ) : undef;
+    return ( defined $cl && !ref($cl) && $cl =~ /\A([0-9]+)\z/ ) ? ( $1 + 0 ) : undef;
 }
 
 sub resolve_url_meta ( $self, $url, $explicit_sha = '' ) {
@@ -339,7 +342,7 @@ sub discover ( $self, %opts ) {
         }
         catch ($e) {
             chomp $e;
-            push @warnings, "Query failed ($q_url): $e";
+            push @warnings, "Query failed (" . sanitize_print($q_url) . "): " . sanitize_print($e);
             next;
         }
         if ( ref($rows) ne 'ARRAY' ) {
@@ -392,7 +395,7 @@ sub discover ( $self, %opts ) {
                 }
                 catch ($e) {
                     chomp $e;
-                    push @warnings, "Tree inspect failed ($repo): $e";
+                    push @warnings, "Tree inspect failed (" . sanitize_print($repo) . "): " . sanitize_print($e);
                 }
             }
 

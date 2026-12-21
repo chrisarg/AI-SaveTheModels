@@ -1,0 +1,1 @@
+{"version":5,"vars":[{"definition":"our","name":"$VERSION","line":6,"containerName":"main::","kind":13},{"containerName":"","kind":2,"name":"Moo","line":6}]}

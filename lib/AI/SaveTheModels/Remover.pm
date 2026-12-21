@@ -692,6 +692,61 @@ sub plan ( $self, %opts ) {
     };
 }
 
+sub _delete_dir_anchored ( $dir, $freed_ref, $count_ref, $errs_ref ) {
+    # Security invariant (SEC-10): Single-pass lstat-before-action recursive deletion
+    # with pre/post (dev, ino) verification to eliminate two-pass chmod/unlink symlink TOCTOU.
+    my @lst = lstat($dir);
+    if ( !@lst ) {
+        push @$errs_ref, { path => $dir, error => "$!" } if $! != ENOENT;
+        return;
+    }
+
+    if ( -l _ ) {
+        # Symlink inside tree: unlink the link itself, never recurse or chmod!
+        if ( unlink($dir) || $! == ENOENT ) {
+            $$count_ref += 1;
+        }
+        else {
+            push @$errs_ref, { path => $dir, error => "$!" };
+        }
+        return;
+    }
+
+    if ( !-d _ ) {
+        my $sz = ( -s _ // 0 ) + 0;
+        chmod oct('0600'), $dir if !is_win() && !-w _;
+        if ( unlink($dir) || $! == ENOENT ) {
+            $$freed_ref += $sz;
+            $$count_ref += 1;
+        }
+        else {
+            push @$errs_ref, { path => $dir, error => "$!" };
+        }
+        return;
+    }
+
+    chmod oct('0700'), $dir if !-w _;
+    opendir( my $dh, $dir ) or do {
+        push @$errs_ref, { path => $dir, error => "$!" } if $! != ENOENT;
+        return;
+    };
+    my @children = grep { $_ ne '.' && $_ ne '..' } readdir($dh);
+    closedir($dh);
+
+    for my $name (@children) {
+        my $child = File::Spec->catfile( $dir, $name );
+        _delete_dir_anchored( $child, $freed_ref, $count_ref, $errs_ref );
+    }
+
+    my @post = lstat($dir);
+    if ( @post && !-l _ && -d _ && ( is_win() || ( $post[0] == $lst[0] && $post[1] == $lst[1] ) ) ) {
+        if ( !rmdir($dir) && $! != ENOENT ) {
+            push @$errs_ref, { path => $dir, error => "$!" };
+        }
+    }
+    return;
+}
+
 sub _delete_tree_bottom_up ($target) {
     my @errors;
     my $deleted_files = 0;
@@ -706,68 +761,7 @@ sub _delete_tree_bottom_up ($target) {
         return ( 0, 0, [] );
     }
 
-    if ( -f $target ) {
-        my $sz = ( -s $target // 0 ) + 0;
-        chmod oct('0600'), $target if !-w $target;
-        if ( unlink($target) || $! == ENOENT ) {
-            $freed_bytes   += $sz;
-            $deleted_files += 1;
-        }
-        else {
-            push @errors, { path => $target, error => "$!" };
-        }
-        return ( $freed_bytes, $deleted_files, \@errors );
-    }
-
-    # Walk directory without following symlinks; collect entries and remove bottom-up
-    my @files_and_links;
-    my @dirs;
-
-    find(
-        {
-            no_chdir => 1,
-            wanted   => sub {
-                my $p = $File::Find::name;
-                if ( -l $p ) {
-                    $File::Find::prune = 1;
-                    push @files_and_links, [ $p, 0, 1 ];
-                    return;
-                }
-                if ( -d $p ) {
-                    chmod oct('0700'), $p if !-w $p;
-                    push @dirs, $p;
-                }
-                elsif ( -f $p ) {
-                    push @files_and_links, [ $p, ( -s _ // 0 ) + 0, 0 ];
-                }
-                else {
-                    push @files_and_links, [ $p, 0, 0 ];
-                }
-            },
-        },
-        $target
-    );
-
-    for my $entry (@files_and_links) {
-        my ( $p, $sz, $is_link ) = @$entry;
-        chmod oct('0600'), $p if !$is_link && !-w $p;
-        if ( unlink($p) || $! == ENOENT ) {
-            $freed_bytes   += $sz;
-            $deleted_files += 1;
-        }
-        else {
-            push @errors, { path => $p, error => "$!" };
-        }
-    }
-
-    # Remove directories deepest-first
-    for my $d ( sort { length($b) <=> length($a) } @dirs ) {
-        chmod oct('0700'), $d if !-w $d;
-        if ( !rmdir($d) && $! != ENOENT ) {
-            push @errors, { path => $d, error => "$!" };
-        }
-    }
-
+    _delete_dir_anchored( $target, \$freed_bytes, \$deleted_files, \@errors );
     return ( $freed_bytes, $deleted_files, \@errors );
 }
 
@@ -820,10 +814,11 @@ sub execute ( $self, $plan ) {
         \@locks,
         sub {
             my $stop_sig = '';
-            local $SIG{INT}   = sub { $stop_sig ||= 'INT'; };
-            local $SIG{TERM}  = sub { $stop_sig ||= 'TERM'; };
-            local $SIG{HUP}   = sub { $stop_sig ||= 'HUP'; };
-            local $SIG{BREAK} = sub { $stop_sig ||= 'BREAK'; } if exists $SIG{BREAK};
+            # Security invariant (SEC-17): Localize $! and $^E inside %SIG handlers.
+            local $SIG{INT}   = sub { local ( $!, $^E ); $stop_sig ||= 'INT'; };
+            local $SIG{TERM}  = sub { local ( $!, $^E ); $stop_sig ||= 'TERM'; };
+            local $SIG{HUP}   = sub { local ( $!, $^E ); $stop_sig ||= 'HUP'; };
+            local $SIG{BREAK} = sub { local ( $!, $^E ); $stop_sig ||= 'BREAK'; } if exists $SIG{BREAK};
 
             my $freed_bytes   = 0;
             my $deleted_files = 0;

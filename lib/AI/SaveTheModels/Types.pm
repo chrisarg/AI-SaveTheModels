@@ -22,9 +22,12 @@ use Type::Library -base, -declare => qw(
   SourceKind
   PositiveInt
   NonNegInt
+  FiniteNonNegNum
 );
 use Type::Utils -all;
-use Types::Standard qw(Int Str);
+use Types::Standard qw(Int Num Str);
+use POSIX qw(isfinite);
+use AI::SaveTheModels::Security qw(has_bidi_or_c1 is_unsafe_win_segment);
 
 declare PositiveInt,
   as Int,
@@ -36,15 +39,22 @@ declare NonNegInt,
   where { $_ >= 0 },
   message { 'Must be a non-negative integer (>= 0)' };
 
+# Security invariant (SEC-16): Reject NaN, Inf, and -Inf in numeric timeouts/delays/byte counts.
+declare FiniteNonNegNum,
+  as Num,
+  where { isfinite($_) && $_ >= 0 },
+  message { 'Must be a finite non-negative number' };
+
 declare SafeId,
   as Str,
   where {
     length($_) > 0
-      && $_ =~ /\A[A-Za-z0-9][A-Za-z0-9._-]*\z/
-      && $_ !~ /\A\.{1,2}\z/;
+      && $_ =~ /\A[A-Za-z0-9][A-Za-z0-9._-]*\z/a
+      && $_ !~ /\A\.{1,2}\z/
+      && !is_unsafe_win_segment($_);
   },
   message {
-    'Unsafe identifier (expected alphanumeric start, chars [A-Za-z0-9._-] only)';
+    'Unsafe identifier (expected alphanumeric start, chars [A-Za-z0-9._-] only, no Windows reserved names)';
   };
 
 declare SafeEngineId,
@@ -56,6 +66,8 @@ declare SafeEngineId,
     'Unsafe or reserved engine/venv identifier (must be a SafeId and not reserved names "models" or "archives")';
   };
 
+# Security invariant (SEC-07, SEC-15): Reject Windows ADS/reserved names/trailing dots and
+# Unicode C1/Bidi override characters in leaf filenames.
 declare SafeFilename,
   as Str,
   where {
@@ -63,9 +75,11 @@ declare SafeFilename,
       && $_ ne '.'
       && $_ ne '..'
       && $_ !~ m{[\\/\x00-\x1f\x7f]}
-      && $_ !~ /\A[A-Za-z]:/;
+      && $_ !~ /\A[A-Za-z]:/
+      && !has_bidi_or_c1($_)
+      && !is_unsafe_win_segment($_);
   },
-  message { 'Unsafe leaf filename (must not contain path separators, drives, or control bytes)' };
+  message { 'Unsafe leaf filename (must not contain path separators, drives, Windows reserved names, or control/Bidi chars)' };
 
 declare HttpsUrl,
   as Str,
@@ -85,22 +99,26 @@ declare OptionalSha256Hex,
 declare RepoSlug,
   as Str,
   where {
-    if ( $_ =~ m{\A([A-Za-z0-9._-]+)/([A-Za-z0-9._-]+)\z} ) {
+    if ( $_ =~ m{\A([A-Za-z0-9._-]+)/([A-Za-z0-9._-]+)\z}a ) {
       my ( $org, $name ) = ( $1, $2 );
-      return $org !~ /\A\.{1,2}\z/ && $name !~ /\A\.{1,2}\z/;
+      return $org !~ /\A\.{1,2}\z/
+        && $name !~ /\A\.{1,2}\z/
+        && !is_unsafe_win_segment($org)
+        && !is_unsafe_win_segment($name);
     }
     return 0;
   },
-  message { 'Must be a valid two-segment org/name repository slug without dot traversal' };
+  message { 'Must be a valid two-segment org/name repository slug without dot traversal or Windows reserved names' };
 
 declare LicenseToken,
   as Str,
-  where { $_ =~ /\A[a-z0-9.+_-]+\z/ },
+  where { $_ =~ /\A[a-z0-9.+_-]+\z/a },
   message { 'Must be a lowercase SPDX-style license identifier ([a-z0-9.+_-]+)' };
 
+# Security invariant (SEC-16): Enforce ASCII digits on port numbers.
 declare PortNumber,
   as Int,
-  where { $_ >= 1 && $_ <= 65535 },
+  where { $_ =~ /\A[0-9]+\z/ && $_ >= 1 && $_ <= 65535 },
   message { 'Port number must be an integer between 1 and 65535' };
 
 declare SafeHost,
@@ -108,9 +126,10 @@ declare SafeHost,
   where {
     length($_) > 0
       && $_ !~ /[\s\x00-\x1f\x7f]/
+      && !has_bidi_or_c1($_)
       && $_ !~ /\A-/;
   },
-  message { 'Host must be non-empty, contain no whitespace/control bytes, and not begin with -' };
+  message { 'Host must be non-empty, contain no whitespace/control/Bidi chars, and not begin with -' };
 
 declare SafeCliToken,
   as Str,

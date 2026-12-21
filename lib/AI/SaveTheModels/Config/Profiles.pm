@@ -9,23 +9,34 @@ use File::ShareDir ();
 use Path::Tiny qw(path);
 use AI::SaveTheModels::Security qw(safe_name);
 
+sub _is_valid_share_dir ($cand) {
+    # Security invariant (SEC-06): Verify candidate share_dir is a non-symlinked directory
+    # containing expected AI::SaveTheModels profiles and starter catalogs.
+    return 0 unless defined $cand && !-l "$cand" && $cand->is_dir;
+    return $cand->child( 'profiles', 'cpu-only.yaml' )->is_file
+      && $cand->child( 'catalogs', 'default.yaml' )->is_file ? 1 : 0;
+}
+
 sub share_dir ($class) {
     local $@;
     my $installed = eval { File::ShareDir::dist_dir('AI-SaveTheModels') };
-    return path($installed) if !$@ && defined $installed && -d $installed;
+    if ( !$@ && defined $installed && -d $installed ) {
+        my $p = path($installed);
+        return $p if _is_valid_share_dir($p);
+    }
 
     # Fallback for uninstalled git checkout / prove -lr t/
+    # Security invariant (SEC-06): Resolve only from realpath of Profiles.pm (max 5 parent
+    # hops to repo root); never fall back to untrusted CWD ./share.
     my $mod_path = $INC{'AI/SaveTheModels/Config/Profiles.pm'};
-    if ( defined $mod_path ) {
-        my $dir = path($mod_path)->absolute;
-        for ( 1 .. 6 ) {
+    if ( defined $mod_path && -f $mod_path ) {
+        my $dir = eval { path($mod_path)->realpath } // path($mod_path)->absolute;
+        for ( 1 .. 5 ) {
             $dir = $dir->parent;
             my $cand = $dir->child('share');
-            return $cand if $cand->is_dir;
+            return $cand if _is_valid_share_dir($cand);
         }
     }
-    my $cwd_share = path('share');
-    return $cwd_share if $cwd_share->is_dir;
     die "ERROR: Cannot locate AI::SaveTheModels share directory.\n";
 }
 

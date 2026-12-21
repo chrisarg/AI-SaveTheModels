@@ -19,7 +19,17 @@ use AI::SaveTheModels::Security qw(
   assert_not_symlink
   atomic_write_raw
   file_size_nosymlink
+  sanitize_print
+  sysopen_nosymlink_ro
 );
+
+sub _slurp_nosymlink ($file_path) {
+    my $fh = sysopen_nosymlink_ro($file_path);
+    local $/;
+    my $raw = <$fh>;
+    close $fh;
+    return $raw // '';
+}
 
 sub _json_codec () {
     return JSON::MaybeXS->new( utf8 => 1, canonical => 1, pretty => 1 );
@@ -35,7 +45,7 @@ sub generate_keypair ($class) {
     };
 }
 
-sub _load_key ( $key_input, $kind ) {
+sub _load_key ( $key_input, $kind, $allow_file = 1 ) {
     die "ERROR: Missing Ed25519 $kind key.\n"
       unless defined $key_input && length $key_input;
 
@@ -46,9 +56,17 @@ sub _load_key ( $key_input, $kind ) {
         return $pk;
     }
 
-    if ( -f $key_input && !-l $key_input ) {
-        my $content = path($key_input)->slurp_raw;
-        return _load_key( $content, $kind );
+    # Security invariant (SEC-12): Refuse symlink key files explicitly and disable
+    # recursive file lookup when parsing key bytes loaded from disk.
+    if ( $allow_file && $key_input !~ /[\x00\r\n]/ ) {
+        if ( -l $key_input ) {
+            die "ERROR: Refusing symlink Ed25519 $kind key file '"
+              . sanitize_print($key_input) . "'\n";
+        }
+        if ( -f $key_input ) {
+            my $content = _slurp_nosymlink($key_input);
+            return _load_key( $content, $kind, 0 );
+        }
     }
 
     my $clean = $key_input;
@@ -70,12 +88,19 @@ sub _load_key ( $key_input, $kind ) {
     return $pk;
 }
 
-sub _decode_sig ($sig_input) {
+sub _decode_sig ( $sig_input, $allow_file = 1 ) {
     die "ERROR: Empty Ed25519 signature.\n"
       unless defined $sig_input && length $sig_input;
 
-    if ( -f $sig_input && !-l $sig_input ) {
-        $sig_input = path($sig_input)->slurp_raw;
+    # Security invariant (SEC-12): Refuse symlink signature files explicitly and read atomically.
+    if ( $allow_file && $sig_input !~ /[\x00\r\n]/ ) {
+        if ( -l $sig_input ) {
+            die "ERROR: Refusing symlink Ed25519 signature file '"
+              . sanitize_print($sig_input) . "'\n";
+        }
+        if ( -f $sig_input ) {
+            return _decode_sig( _slurp_nosymlink($sig_input), 0 );
+        }
     }
 
     return $sig_input if length($sig_input) == 64 && $sig_input =~ /[^\x20-\x7e]/;
@@ -174,8 +199,8 @@ sub export_dir ( $class, $models_dir, $out_path, %opts ) {
 
 sub sign_manifest ( $class, $manifest_path, $private_key, %opts ) {
     assert_not_symlink($manifest_path);
-    my $payload  = path($manifest_path)->slurp_raw;
-    my $pk       = _load_key( $private_key, 'private' );
+    my $payload  = _slurp_nosymlink($manifest_path);
+    my $pk       = _load_key( $private_key, 'private', 1 );
     my $sig_raw  = $pk->sign_message($payload);
     my $sig_b64  = encode_base64( $sig_raw, '' ) . "\n";
     my $sig_path = $opts{sig_path} // "$manifest_path.sig";
@@ -186,24 +211,55 @@ sub sign_manifest ( $class, $manifest_path, $private_key, %opts ) {
 sub verify_manifest_signature ( $class, $manifest_path, $public_key, %opts ) {
     assert_not_symlink($manifest_path);
     my $sig_path = $opts{sig_path} // "$manifest_path.sig";
-    assert_not_symlink($sig_path) if !ref($sig_path) && -e $sig_path;
+    assert_not_symlink($sig_path) if !ref($sig_path) && -l $sig_path;
 
-    my $payload = path($manifest_path)->slurp_raw;
-    my $pk      = _load_key( $public_key, 'public' );
-    my $sig_raw = _decode_sig( $opts{signature} // $sig_path );
+    my $payload = _slurp_nosymlink($manifest_path);
+    my $pk      = _load_key( $public_key, 'public', 1 );
+    my $sig_raw = _decode_sig( $opts{signature} // $sig_path, 1 );
     return $pk->verify_message( $sig_raw, $payload ) ? 1 : 0;
 }
 
-sub load_manifest ( $class, $manifest_path ) {
+sub _validate_manifest_data ( $data, $manifest_path ) {
+    die "ERROR: Invalid manifest format in '$manifest_path'.\n"
+      unless ref($data) eq 'HASH' && ref( $data->{files} ) eq 'ARRAY';
+    for my $f ( @{ $data->{files} } ) {
+        die "ERROR: Invalid manifest file record in '$manifest_path'.\n"
+          unless ref($f) eq 'HASH' && defined( $f->{rel_path} ) && !ref( $f->{rel_path} ) && length( $f->{rel_path} );
+        # Security invariant (SEC-16): Require manifest file sizes to be non-negative ASCII integers.
+        if ( exists $f->{size} && defined $f->{size} ) {
+            die "ERROR: Invalid file size in manifest '$manifest_path' for '"
+              . sanitize_print( $f->{rel_path} ) . "'.\n"
+              if ref( $f->{size} ) || $f->{size} !~ /\A[0-9]+\z/;
+            $f->{size} = $f->{size} + 0;
+        }
+    }
+    return $data;
+}
+
+sub load_and_verify_manifest ( $class, $manifest_path, %opts ) {
     assert_not_symlink($manifest_path);
     die "ERROR: Manifest file '$manifest_path' does not exist.\n"
       unless defined $manifest_path && -f $manifest_path;
 
-    my $raw  = path($manifest_path)->slurp_raw;
+    # Security invariant (SEC-12): Read manifest bytes once via O_NOFOLLOW, verify the
+    # Ed25519 signature over the exact in-memory buffer, then decode JSON from that buffer.
+    my $raw = _slurp_nosymlink($manifest_path);
+
+    if ( defined $opts{public_key} && length $opts{public_key} ) {
+        my $sig_path = $opts{sig_path} // "$manifest_path.sig";
+        assert_not_symlink($sig_path) if !ref($sig_path) && -l $sig_path;
+        my $pk      = _load_key( $opts{public_key}, 'public', 1 );
+        my $sig_raw = _decode_sig( $opts{signature} // $sig_path, 1 );
+        die "ERROR: Offline manifest Ed25519 signature verification FAILED!\n"
+          unless $pk->verify_message( $sig_raw, $raw );
+    }
+
     my $data = _json_codec()->decode($raw);
-    die "ERROR: Invalid manifest format in '$manifest_path'.\n"
-      unless ref($data) eq 'HASH' && ref( $data->{files} ) eq 'ARRAY';
-    return $data;
+    return _validate_manifest_data( $data, $manifest_path );
+}
+
+sub load_manifest ( $class, $manifest_path ) {
+    return $class->load_and_verify_manifest($manifest_path);
 }
 
 =head1 NAME

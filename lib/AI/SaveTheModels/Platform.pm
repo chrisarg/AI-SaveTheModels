@@ -15,7 +15,7 @@ use File::Path qw(make_path);
 use File::Spec;
 use IPC::Run3 qw(run3);
 
-use AI::SaveTheModels::Security qw(assert_not_symlink assert_safe_cmd_args);
+use AI::SaveTheModels::Security qw(assert_not_symlink assert_safe_cmd_args rel_to_local);
 
 our @EXPORT_OK = qw(
   is_win
@@ -81,21 +81,35 @@ sub is_exe ($p) {
     return defined($p) && !ref($p) && -f $p && ( is_win() || -x _ ) ? 1 : 0;
 }
 
+sub _is_win_batch_shim ($p) {
+    return 0 unless is_win() && defined $p;
+    # Security invariant (SEC-02): Strip Win32 trailing spaces/dots before extension
+    # matching so "shim.cmd." or "shim.bat " cannot bypass batch-shim rejection.
+    ( my $trimmed = $p ) =~ s/[\s.]+\z//;
+    return $trimmed =~ /\.(?:bat|cmd)\z/i ? 1 : 0;
+}
+
 sub _probe_candidate_in_dir ( $dir, $name ) {
     my @exts = is_win() ? ( '', '.EXE', '.COM' ) : ('');
     my $base = File::Spec->catfile( $dir, $name );
     for my $ext (@exts) {
         my $p = "$base$ext";
-        next if is_win() && $p =~ /\.(?:bat|cmd)\z/i;
+        next if _is_win_batch_shim($p);
         return $p if is_exe($p);
     }
     return;
 }
 
 sub _probe_alien_module ( $mod, $name ) {
-    return unless defined $mod && $mod =~ /\A[A-Za-z_][A-Za-z0-9_:]*(?:::[A-Za-z0-9_]+)*\z/;
+    # Security invariant (SEC-04): Enforce strict ASCII Alien::* namespace syntax
+    # and load via block eval + require path instead of string eval.
+    return
+      unless defined $mod
+      && !ref($mod)
+      && $mod =~ /\AAlien::[A-Za-z_][A-Za-z0-9_]*(?:::[A-Za-z_][A-Za-z0-9_]*)*\z/a;
+    ( my $mod_file = "$mod.pm" ) =~ s{::}{/}g;
     local $@;
-    my $loaded = eval "require $mod; 1";
+    my $loaded = eval { require $mod_file; 1 };
     return unless $loaded;
     return unless $mod->can('bin_dir');
 
@@ -109,8 +123,11 @@ sub _probe_alien_module ( $mod, $name ) {
         if ( $mod->can('exe') ) {
             my $alien_exe = eval { $mod->exe };
             if ( !$@ && defined $alien_exe && length $alien_exe ) {
-                my $p = _probe_candidate_in_dir( $d, $alien_exe );
-                return $p if defined $p;
+                my $safe = eval { rel_to_local( $d, $alien_exe ) };
+                if ( !$@ && defined $safe ) {
+                    my $p = _probe_candidate_in_dir( $d, $alien_exe );
+                    return $p if defined $p;
+                }
             }
         }
     }
@@ -128,7 +145,7 @@ sub resolve_tool_with_source ( $name, %opts ) {
     if ( defined $explicit && length $explicit ) {
         for my $ext (@exts) {
             my $p = "$explicit$ext";
-            next if is_win() && $p =~ /\.(?:bat|cmd)\z/i;
+            next if _is_win_batch_shim($p);
             return { path => $p, source => 'explicit', alien_module => undef }
               if is_exe($p);
         }
@@ -138,18 +155,27 @@ sub resolve_tool_with_source ( $name, %opts ) {
     if ( File::Spec->file_name_is_absolute($name) || $name =~ m{[\\/]} ) {
         for my $ext (@exts) {
             my $p = "$name$ext";
-            next if is_win() && $p =~ /\.(?:bat|cmd)\z/i;
+            next if _is_win_batch_shim($p);
             return { path => $p, source => 'explicit', alien_module => undef }
               if is_exe($p);
         }
         return { path => undef, source => undef, alien_module => undef };
     }
 
-    # 2. System PATH (rejecting .bat/.cmd shims on Windows)
+    # 2. System PATH (rejecting .bat/.cmd shims on Windows and CWD/relative entries)
+    # Security invariant (SEC-02): Filter out '.' and relative directories from
+    # File::Spec->path() (Windows unconditionally prepends '.') to prevent CWD hijacking.
     my @path_dirs =
       exists $opts{path_dirs}
-      ? @{ $opts{path_dirs} }
-      : ( grep { defined && length } File::Spec->path() );
+      ? ( grep { defined($_) && length($_) && $_ ne '.' } @{ $opts{path_dirs} } )
+      : (
+        grep {
+            defined($_)
+              && length($_)
+              && $_ ne '.'
+              && File::Spec->file_name_is_absolute($_)
+        } File::Spec->path()
+      );
 
     for my $dir (@path_dirs) {
         if ( my $p = _probe_candidate_in_dir( $dir, $name ) ) {
@@ -190,7 +216,7 @@ sub _capture_quiet (@cmd) {
 
 sub detect_jobs () {
     return $1 + 0
-      if ( $ENV{NUMBER_OF_PROCESSORS} // '' ) =~ /\A(\d+)\z/ && $1 > 0;
+      if ( $ENV{NUMBER_OF_PROCESSORS} // '' ) =~ /\A([0-9]+)\z/ && $1 > 0;
     if ( !is_win() ) {
         for my $cmd (
             ['nproc'],
@@ -199,7 +225,7 @@ sub detect_jobs () {
           )
         {
             my $out = _capture_quiet(@$cmd);
-            return $1 + 0 if defined $out && $out =~ /(\d+)/ && $1 > 0;
+            return $1 + 0 if defined $out && $out =~ /([0-9]+)/ && $1 > 0;
         }
     }
     return 4;
@@ -371,14 +397,14 @@ sub term_cols () {
         my ($w) = Term::ReadKey::GetTerminalSize(*STDOUT);
         $w;
     };
-    return $rk_cols if defined $rk_cols && $rk_cols =~ /\A\d+\z/ && $rk_cols >= 20;
+    return $rk_cols if defined $rk_cols && $rk_cols =~ /\A[0-9]+\z/ && $rk_cols >= 20;
 
     return $1 + 0
-      if ( $ENV{COLUMNS} // '' ) =~ /\A(\d+)\z/ && $1 >= 20;
+      if ( $ENV{COLUMNS} // '' ) =~ /\A([0-9]+)\z/ && $1 >= 20;
 
     if ( !is_win() && -t *STDOUT ) {
         my $out = _capture_quiet( 'tput', 'cols' );
-        return $1 + 0 if defined $out && $out =~ /(\d+)/ && $1 >= 20;
+        return $1 + 0 if defined $out && $out =~ /([0-9]+)/ && $1 >= 20;
     }
     return 80;
 }
@@ -423,7 +449,8 @@ sub acquire_lock ( $lock_path, %opts ) {
 
     sysopen( my $fh, $lock_path, $flags, oct('0600') )
       or die "ERROR: Cannot open lockfile '$lock_path': $!\n";
-    chmod oct('0600'), $lock_path unless is_win();
+    # Security invariant (SEC-11): Use fchmod on the open lockfile descriptor rather than pathname chmod.
+    chmod oct('0600'), $fh unless is_win();
 
     if ( !is_win() ) {
         eval {
@@ -436,9 +463,11 @@ sub acquire_lock ( $lock_path, %opts ) {
     if ( !flock( $fh, LOCK_EX | LOCK_NB ) ) {
         my $err = $!;
         if ( $err == EWOULDBLOCK || $err == EAGAIN ) {
-            seek( $fh, 0, 0 );
-            my $holder = <$fh> // 'unknown';
-            chomp $holder;
+            # Security invariant (SEC-15): Bound lockfile PID read and accept ASCII digits only.
+            sysseek( $fh, 0, 0 );
+            my $buf = '';
+            sysread( $fh, $buf, 64 );
+            my $holder = ( $buf =~ /\A\s*([0-9]+)/a ) ? $1 : 'unknown';
             close $fh;
             die "ERROR: Another stm instance (PID $holder) is already writing to '"
               . dirname($lock_path) . "'.\n";

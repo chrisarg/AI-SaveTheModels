@@ -11,7 +11,13 @@ use File::Path qw(make_path);
 use Types::Standard qw(InstanceOf);
 
 use AI::SaveTheModels::HTTP;
-use AI::SaveTheModels::Security qw(assert_https_url assert_not_symlink file_size_nosymlink);
+use AI::SaveTheModels::Security qw(
+  assert_https_url
+  assert_not_symlink
+  file_size_nosymlink
+  sanitize_print
+  sysopen_nosymlink_wo
+);
 
 with 'AI::SaveTheModels::Role::Downloader';
 
@@ -39,7 +45,6 @@ sub download_file ( $self, $url, $part_path, %opts ) {
     $headers{Range} = "bytes=$existing-" if $want_resume;
 
     my $fh;
-    my $opened_mode;
     my $bytes_written = $want_resume ? $existing : 0;
     my $on_chunk      = $opts{on_chunk};
 
@@ -51,16 +56,10 @@ sub download_file ( $self, $url, $part_path, %opts ) {
             my $status = $response->{status} // 0;
             return unless $status == 200 || $status == 206;
             if ( !$fh ) {
-                assert_not_symlink($part_path);
-                if ( $status == 206 && $want_resume ) {
-                    $opened_mode = '>>:raw';
-                }
-                else {
-                    $opened_mode   = '>:raw';
-                    $bytes_written = 0;
-                }
-                open $fh, $opened_mode, $part_path
-                  or die "ERROR: Cannot open '$part_path': $!\n";
+                my $do_append = ( $status == 206 && $want_resume ) ? 1 : 0;
+                $bytes_written = 0 unless $do_append;
+                # Security invariant (SEC-11): Open .part staging file atomically with O_NOFOLLOW.
+                $fh = sysopen_nosymlink_wo( $part_path, append => $do_append );
             }
             print {$fh} $chunk
               or die "ERROR: Write error on '$part_path': $!\n";
@@ -75,11 +74,13 @@ sub download_file ( $self, $url, $part_path, %opts ) {
 
     # Handle zero-byte valid responses where data_callback was never invoked
     if ( ( $status == 200 || $status == 206 ) && !$fh ) {
-        my $content = $res->{content} // '';
-        assert_not_symlink($part_path);
-        my $mode = ( $status == 206 && $want_resume ) ? '>>:raw' : '>:raw';
-        open my $zfh, $mode, $part_path
-          or return { ok => 0, exit_code => 1, reset_range => 0, error => "open failed: $!" };
+        my $content   = $res->{content} // '';
+        my $do_append = ( $status == 206 && $want_resume ) ? 1 : 0;
+        my $zfh       = eval { sysopen_nosymlink_wo( $part_path, append => $do_append ) };
+        if ( my $err = $@ ) {
+            chomp $err;
+            return { ok => 0, exit_code => 1, reset_range => 0, error => sanitize_print($err) };
+        }
         print {$zfh} $content;
         close $zfh;
         return { ok => 1, http_code => $status, exit_code => 0, reset_range => 0, error => '' };
@@ -99,12 +100,17 @@ sub download_file ( $self, $url, $part_path, %opts ) {
         };
     }
 
+    # Security invariant (SEC-09): Surface HTTP::Tiny 599 TLS/callback diagnostic details.
+    my $detail =
+      ( $status == 599 && defined( $res->{content} ) && length( $res->{content} ) )
+      ? ': ' . sanitize_print( $res->{content} )
+      : '';
     return {
         ok          => 0,
         http_code   => $status,
         exit_code   => 1,
         reset_range => 0,
-        error       => "HTTP $status (" . ( $res->{reason} // 'error' ) . ')',
+        error       => "HTTP $status (" . sanitize_print( $res->{reason} // 'error' ) . ")$detail",
     };
 }
 

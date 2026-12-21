@@ -11,7 +11,7 @@ use JSON::MaybeXS qw(decode_json encode_json);
 use Path::Tiny qw(path);
 use Types::Standard qw(Str);
 
-use AI::SaveTheModels::Security qw(assert_not_symlink atomic_write_raw perl_sq);
+use AI::SaveTheModels::Security qw(assert_not_symlink atomic_write_raw perl_sq sysopen_nosymlink_ro);
 
 my @CATALOG_KEYS = qw(type dir default mmproj flags vae clip_l t5xxl tier engine);
 
@@ -24,7 +24,13 @@ has catalog_path => (
 sub load ($self) {
     my $p = $self->catalog_path;
     return {} unless defined $p && length $p && !-l $p && -f $p;
-    my $raw = eval { path($p)->slurp_raw };
+    my $raw = eval {
+        my $fh = sysopen_nosymlink_ro($p);
+        local $/;
+        my $buf = <$fh>;
+        close $fh;
+        $buf;
+    };
     return {} if $@ || !defined $raw || !length $raw;
     my $data = eval { decode_json($raw) };
     return ( !$@ && ref($data) eq 'HASH' ) ? $data : {};
@@ -155,13 +161,43 @@ sub pick_quant {
     die "No GGUF matching '$pattern' found in $dir\n";
 }
 
+sub _clean_msg {
+    my ($s) = @_;
+    $s //= '';
+    $s =~ s/[\x00-\x1f\x7f]//g;
+    $s =~ s/(?:\xc2[\x80-\x9f]|\xe2\x80[\x8e\x8f\xaa-\xae]|\xe2\x81[\xa6-\xa9])//g;
+    return $s;
+}
+
+# Security invariant (SEC-13): Enforce strict ASCII port digits (\A[0-9]+\z) without
+# trailing-newline matching, reject leading-'-' hosts, and sanitize error output.
 sub checked_host_port {
     my $host = (defined $ENV{HOST} && length $ENV{HOST}) ? $ENV{HOST} : '127.0.0.1';
-    die "Invalid HOST '$host'\n" if $host =~ /[\s\x00-\x1f\x7f]/ || $host =~ /^-/;
+    die "Invalid HOST '" . _clean_msg($host) . "'\n"
+      if $host =~ /[\s\x00-\x1f\x7f]/
+      || $host =~ /(?:\xc2[\x80-\x9f]|\xe2\x80[\x8e\x8f\xaa-\xae]|\xe2\x81[\xa6-\xa9])/
+      || $host =~ /\A-/;
     my $port = (defined $ENV{PORT} && length $ENV{PORT}) ? $ENV{PORT} : 8080;
-    die "Invalid PORT '$port' (expected 1-65535)\n"
-      unless $port =~ /^\d+$/ && $port >= 1 && $port <= 65535;
-    return ($host, $port);
+    die "Invalid PORT '" . _clean_msg($port) . "' (expected 1-65535)\n"
+      unless $port =~ /\A[0-9]+\z/ && $port >= 1 && $port <= 65535;
+    return ($host, int($port));
+}
+
+# Security invariant (SEC-13): Fail closed on unbalanced quotes in model flags and
+# prevent catalog flags from overriding loopback --host/--port defaults.
+sub parse_flags {
+    my ($raw, $forbid_bind) = @_;
+    return () if !defined($raw) || $raw !~ /\S/;
+    my @toks = shellwords($raw);
+    die "Unbalanced quotes in model flags: '" . _clean_msg($raw) . "'\n" unless @toks;
+    for my $t (@toks) {
+        die "Invalid control character in model flags\n" if $t =~ /[\x00\r\n]/;
+        if ($forbid_bind && $t =~ /\A--(?:host|port)(?:=|\z)/) {
+            die "Refusing network bind flag '" . _clean_msg($t)
+              . "' in catalog flags; set HOST/PORT instead.\n";
+        }
+    }
+    return @toks;
 }
 
 if (!@ARGV) {
@@ -190,8 +226,8 @@ if (@ARGV && $ARGV[0] =~ /^--quant=(.+)$/) {
     $quant_opt = shift @ARGV;
 }
 
-my @base_flags = shellwords($m->{flags} // '');
 my $type       = $m->{type} // 'python';
+my @base_flags = parse_flags($m->{flags} // '', ($type eq 'llm' || $type eq 'strata') ? 1 : 0);
 
 if ($type eq 'llm') {
     my $gguf = pick_quant($m->{dir}, $quant_opt, $m->{default});

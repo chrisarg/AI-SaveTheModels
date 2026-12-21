@@ -16,7 +16,7 @@ use Time::HiRes qw(time);
 use Types::Standard qw(Bool HashRef Num Str);
 
 use AI::SaveTheModels::Platform qw(is_win);
-use AI::SaveTheModels::Security qw(assert_not_symlink atomic_write_raw);
+use AI::SaveTheModels::Security qw(assert_not_symlink atomic_write_raw sysopen_nosymlink_ro);
 
 my @STAT_KEYS = qw(size mtime ctime ino);
 
@@ -83,18 +83,24 @@ sub file_stat_sig ( $self_or_class, $file_path ) {
 }
 
 sub sha256_file ( $self_or_class, $file_path ) {
-    assert_not_symlink($file_path);
-    die "ERROR: Cannot hash missing or non-regular file '$file_path'\n"
-      unless defined $file_path && -f $file_path;
+    # Security invariant (SEC-11): Open file atomically with O_NOFOLLOW before hashing.
+    my $fh  = sysopen_nosymlink_ro($file_path);
     my $sha = Digest::SHA->new(256);
-    $sha->addfile( $file_path, 'b' );
+    $sha->addfile($fh);
+    close $fh;
     return lc( $sha->hexdigest );
 }
 
 sub _read_disk_entries ($self) {
     my $p = $self->ledger_path;
     return {} unless defined $p && length $p && !-l $p && -f $p;
-    my $raw = eval { path($p)->slurp_raw };
+    my $raw = eval {
+        my $fh = sysopen_nosymlink_ro($p);
+        local $/;
+        my $buf = <$fh>;
+        close $fh;
+        $buf;
+    };
     return {} if $@ || !defined $raw || !length $raw;
     my $data = eval { decode_json($raw) };
     return ( !$@ && ref($data) eq 'HASH' ) ? $data : {};

@@ -10,8 +10,10 @@ use Digest::SHA ();
 use File::Basename qw(basename);
 use File::Path qw(remove_tree);
 use File::Spec;
+use POSIX qw(isfinite);
+use Scalar::Util qw(looks_like_number);
 use Time::HiRes qw(sleep time);
-use Types::Standard qw(Bool ConsumerOf InstanceOf Int Maybe Num Str);
+use Types::Standard qw(Bool ConsumerOf InstanceOf Int Maybe Str);
 
 use AI::SaveTheModels::Downloader::Curl;
 use AI::SaveTheModels::Downloader::HTTPTiny;
@@ -23,9 +25,11 @@ use AI::SaveTheModels::Security qw(
   create_private_tempdir
   file_size_nosymlink
   sanitize_print
+  sysopen_nosymlink_ro
 );
 use AI::SaveTheModels::Transfer::QueueItem;
 use AI::SaveTheModels::Transfer::Worker;
+use AI::SaveTheModels::Types qw(FiniteNonNegNum);
 use AI::SaveTheModels::UI::Progress;
 
 my $VERIFY_CHUNK_BYTES = 8 * 1024 * 1024;
@@ -41,8 +45,11 @@ has parallel => (
     is      => 'ro',
     isa     => Int,
     default => sub { 1 },
+    # Security invariant (SEC-16): Guard numeric coercions against NaN/Inf/refs.
     coerce  => sub {
-        my $v = int( $_[0] // 1 );
+        return 1 unless defined $_[0];
+        return $_[0] if ref( $_[0] ) || !looks_like_number( $_[0] ) || !isfinite( $_[0] );
+        my $v = int( $_[0] );
         $v = 1 if $v < 1;
         $v = $WIN_MAX_WORKERS if is_win() && $v > $WIN_MAX_WORKERS;
         return $v;
@@ -59,26 +66,40 @@ has retries => (
     is      => 'ro',
     isa     => Int,
     default => sub { 5 },
-    coerce  => sub { my $v = int( $_[0] // 5 ); $v < 1 ? 1 : $v },
+    coerce  => sub {
+        return 5 unless defined $_[0];
+        return $_[0] if ref( $_[0] ) || !looks_like_number( $_[0] ) || !isfinite( $_[0] );
+        my $v = int( $_[0] );
+        return $v < 1 ? 1 : $v;
+    },
 );
 
 has retry_passes => (
     is      => 'ro',
     isa     => Int,
     default => sub { 2 },
-    coerce  => sub { my $v = int( $_[0] // 2 ); $v < 0 ? 0 : $v },
+    coerce  => sub {
+        return 2 unless defined $_[0];
+        return $_[0] if ref( $_[0] ) || !looks_like_number( $_[0] ) || !isfinite( $_[0] );
+        my $v = int( $_[0] );
+        return $v < 0 ? 0 : $v;
+    },
 );
 
 has retry_wait => (
     is      => 'ro',
-    isa     => Num,
+    isa     => FiniteNonNegNum,
     default => sub { 30 },
-    coerce  => sub { my $v = $_[0] // 30; $v < 0 ? 0 : $v },
+    coerce  => sub {
+        return 30 unless defined $_[0];
+        return $_[0] if ref( $_[0] ) || !looks_like_number( $_[0] ) || !isfinite( $_[0] );
+        return $_[0] < 0 ? 0 : $_[0];
+    },
 );
 
 has backoff_base => (
     is      => 'ro',
-    isa     => Num,
+    isa     => FiniteNonNegNum,
     default => sub { 5 },
 );
 
@@ -86,7 +107,12 @@ has timeout => (
     is      => 'ro',
     isa     => Int,
     default => sub { 120 },
-    coerce  => sub { my $v = int( $_[0] // 120 ); $v < 10 ? 10 : $v },
+    coerce  => sub {
+        return 120 unless defined $_[0];
+        return $_[0] if ref( $_[0] ) || !looks_like_number( $_[0] ) || !isfinite( $_[0] );
+        my $v = int( $_[0] );
+        return $v < 10 ? 10 : $v;
+    },
 );
 
 has fail_fast => (
@@ -144,25 +170,68 @@ sub _build_worker ($self) {
     );
 }
 
+sub _cleanup_cfg_dir ($self) {
+    my $dir = $self->_cfg_dir;
+    return unless defined $dir && length $dir;
+    if ( !-l $dir && -d $dir ) {
+        remove_tree( $dir, { safe => 1 } );
+    }
+    $self->_cfg_dir(undef);
+    return;
+}
+
+sub DESTROY ($self) {
+    # Security invariant (SEC-17): Preserve error globals during destructor cleanup of _cfg_dir.
+    local ( $!, $?, $@, $^E );
+    eval { $self->_cleanup_cfg_dir };
+    return;
+}
+
 sub _build_downloader ($self) {
-    my $cfg_dir = create_private_tempdir('stm-curl-XXXXXXXX');
-    $self->_cfg_dir($cfg_dir);
-    my $curl = AI::SaveTheModels::Downloader::Curl->new(
-        timeout => $self->timeout,
-        cfg_dir => $cfg_dir,
-    );
-    return $curl if $curl->check_available;
+    # Security invariant (SEC-17): Check curl availability before creating a private temp dir
+    # so fallback to HTTPTiny never leaks /tmp/stm-curl-* directories.
+    my $probe = AI::SaveTheModels::Downloader::Curl->new( timeout => $self->timeout );
+    if ( $probe->check_available ) {
+        my $cfg_dir = create_private_tempdir('stm-curl-XXXXXXXX');
+        $self->_cfg_dir($cfg_dir);
+        return AI::SaveTheModels::Downloader::Curl->new(
+            timeout => $self->timeout,
+            cfg_dir => $cfg_dir,
+        );
+    }
     return AI::SaveTheModels::Downloader::HTTPTiny->new;
 }
 
 sub _normalize_queue ( $self, $raw_items ) {
-    my ( %seen_dest, @queue );
+    my ( %seen_exact, %seen_folded, @queue );
     for my $raw (@$raw_items) {
         my $item =
           ref($raw) eq 'HASH'
           ? AI::SaveTheModels::Transfer::QueueItem->new(%$raw)
           : $raw;
-        next if $seen_dest{ $item->dest }++;
+
+        # Security invariant (SEC-14): Detect exact and case-folded destination collisions
+        # across workers (protecting Windows/macOS filesystems and conflicting duplicates).
+        ( my $exact = File::Spec->canonpath( $item->dest ) ) =~ s{\\}{/}g;
+        my $folded = lc($exact);
+
+        if ( my $prev = $seen_exact{$exact} // $seen_folded{$folded} ) {
+            my $prev_exact = $seen_exact{$exact};
+            if (   defined $prev_exact
+                && $prev->url eq $item->url
+                && lc( $prev->sha256 // '' ) eq lc( $item->sha256 // '' ) )
+            {
+                next;
+            }
+            die "ERROR: Conflicting queue destination collision for '"
+              . sanitize_print( $item->dest )
+              . "' (conflicts with '"
+              . sanitize_print( $prev->dest ) . "': "
+              . sanitize_print( $item->url ) . ' vs '
+              . sanitize_print( $prev->url ) . ").\n";
+        }
+        $seen_exact{$exact}   = $item;
+        $seen_folded{$folded} = $item;
         push @queue, $item;
     }
     return \@queue;
@@ -437,7 +506,9 @@ sub _run_batch_async ( $self, $queue, $max_workers, $label, $stop_sig_ref ) {
                     }
 
                     if ( $self->verify && length( $item->sha256 ) == 64 ) {
-                        if ( open my $vfh, '<:raw', $part ) {
+                        # Security invariant (SEC-11): Open .part file via O_NOFOLLOW before hashing.
+                        my $vfh = eval { sysopen_nosymlink_ro($part) };
+                        if ($vfh) {
                             $w->{state}        = 'VERIFY';
                             $w->{verify_fh}    = $vfh;
                             $w->{sha}          = Digest::SHA->new(256);
@@ -447,11 +518,13 @@ sub _run_batch_async ( $self, $queue, $max_workers, $label, $stop_sig_ref ) {
                             # Fall through to run the first chunk immediately on this tick
                         }
                         else {
+                            my $open_err = $@ || "$!";
+                            chomp $open_err;
                             $reaped++;
                             delete $active{$slot};
                             $ui->clear_slot($slot);
                             @free_slots = sort { $a <=> $b } ( @free_slots, $slot );
-                            $job->{last_error} = "cannot open '$part' for SHA256 verify: $!";
+                            $job->{last_error} = "cannot open '$part' for SHA256 verify: $open_err";
                             $ui->done_files( $ui->done_files + 1 );
                             $ui->fail_count( $ui->fail_count + 1 );
                             $ui->log_event( sprintf( '!!  [FAIL] %s: %s', $item->dest, $job->{last_error} ), 1 );
@@ -628,13 +701,16 @@ sub _run_batch_sync ( $self, $queue, $label, $stop_sig_ref ) {
 
 sub run ( $self, $raw_items ) {
     my $queue = $self->_normalize_queue($raw_items);
-    return {
-        ok          => 1,
-        succeeded   => [],
-        failed      => [],
-        interrupted => 0,
-        exit_code   => 0,
-    } unless @$queue;
+    if ( !@$queue ) {
+        $self->_cleanup_cfg_dir;
+        return {
+            ok          => 1,
+            succeeded   => [],
+            failed      => [],
+            interrupted => 0,
+            exit_code   => 0,
+        };
+    }
 
     my $lock_path = File::Spec->catfile( $self->models_dir, '.stm.lock' );
 
@@ -645,10 +721,11 @@ sub run ( $self, $raw_items ) {
             $self->ledger->reload;
 
             my $stop_sig = '';
-            local $SIG{INT}   = sub { $stop_sig ||= 'INT'; };
-            local $SIG{TERM}  = sub { $stop_sig ||= 'TERM'; };
-            local $SIG{HUP}   = sub { $stop_sig ||= 'HUP'; };
-            local $SIG{BREAK} = sub { $stop_sig ||= 'BREAK'; } if exists $SIG{BREAK};
+            # Security invariant (SEC-17): Localize $! and $^E inside %SIG handlers.
+            local $SIG{INT}   = sub { local ( $!, $^E ); $stop_sig ||= 'INT'; };
+            local $SIG{TERM}  = sub { local ( $!, $^E ); $stop_sig ||= 'TERM'; };
+            local $SIG{HUP}   = sub { local ( $!, $^E ); $stop_sig ||= 'HUP'; };
+            local $SIG{BREAK} = sub { local ( $!, $^E ); $stop_sig ||= 'BREAK'; } if exists $SIG{BREAK};
 
             my ( $all_ok, $cur_failed ) = ( [], [] );
             my $use_async = $self->downloader->can('spawn_download') ? 1 : 0;
@@ -696,10 +773,7 @@ sub run ( $self, $raw_items ) {
             my $err = $@;
 
             $self->ledger->flush;
-            if ( defined $self->_cfg_dir && -d $self->_cfg_dir ) {
-                remove_tree( $self->_cfg_dir, { safe => 1 } );
-                $self->_cfg_dir(undef);
-            }
+            $self->_cleanup_cfg_dir;
 
             die $err if $err;
 

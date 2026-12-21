@@ -32,11 +32,39 @@ our @EXPORT_OK = qw(
   archive_git_source
   record_engine_archive
   resolve_build_binary
+  validate_engine_env
 );
+
+# Security invariant (SEC-03): Block dynamic linker, interpreter, VCS/build wrapper,
+# proxy, TLS trust-store, and shell environment overrides from untrusted configs
+# unless --trust-config is explicitly enabled.
+my $UNSAFE_ENV_KEY_RE =
+  qr/\A(?:LD_|DYLD_|PATH\z|PERL|PYTHON|GIT_|RUSTC|CARGO_|CMAKE_|MAKE|SSL_|CURL_|HTTPS?_PROXY\z|ALL_PROXY\z|NO_PROXY\z|SHELL\z|BASH_ENV\z|ENV\z|IFS\z)/ia;
+
+sub validate_engine_env ( $env_ref, %opts ) {
+    return {} unless defined $env_ref;
+    die "ERROR: Engine env must be a hashref.\n" unless ref($env_ref) eq 'HASH';
+    for my $k ( sort keys %$env_ref ) {
+        my $v = $env_ref->{$k};
+        die "ERROR: Unsafe engine environment variable name '" . sanitize_print( $k // '' ) . "'\n"
+          if !defined($k) || !length($k) || $k =~ /[\x00\r\n=]/;
+        die "ERROR: Unsafe value for engine environment variable '" . sanitize_print($k) . "'\n"
+          if !defined($v) || ref($v) || $v =~ /[\x00\r\n]/;
+        if ( !$opts{trust_config} && $k =~ $UNSAFE_ENV_KEY_RE ) {
+            die "ERROR: Refusing sensitive engine environment variable '"
+              . sanitize_print($k)
+              . "' from config (pass --trust-config to allow).\n";
+        }
+    }
+    return $env_ref;
+}
 
 sub run_cmd ( $cmd_ref, %opts ) {
     die "ERROR: Command must be a non-empty arrayref.\n"
       unless ref($cmd_ref) eq 'ARRAY' && @$cmd_ref;
+
+    validate_engine_env( $opts{env}, trust_config => $opts{trust_config} )
+      if defined $opts{env};
 
     my $exe = find_tool( $cmd_ref->[0] )
       or die "ERROR: Required tool '" . sanitize_print( $cmd_ref->[0] ) . "' not found.\n";
@@ -107,8 +135,25 @@ sub git_sync ( $repo_url, $dest_dir, %opts ) {
     assert_safe_arg( $rev, 'git rev' ) if length $rev;
 
     if ( -d File::Spec->catdir( $dest_dir, '.git' ) ) {
+        # Security invariant (SEC-03): Verify existing checkout's origin remote matches
+        # configured HTTPS repo URL before fetching to prevent stale-remote drift.
+        my $origin_res = run_cmd(
+            [ 'git', '-C', $dest_dir, 'remote', 'get-url', 'origin' ],
+            capture => 1,
+        );
+        if ( $origin_res->{ok} ) {
+            chomp( my $cur_origin = $origin_res->{stdout} // '' );
+            if ( length($cur_origin) && $cur_origin ne $repo_url ) {
+                die "ERROR: Existing git checkout '$dest_dir' has origin '"
+                  . sanitize_print($cur_origin)
+                  . "' which does not match configured repo '"
+                  . sanitize_print($repo_url) . "'.\n";
+            }
+        }
+
+        # Security invariant (SEC-03): Restrict all git network operations strictly to HTTPS.
         my $res = run_cmd(
-            [ 'git', '-C', $dest_dir, 'fetch', '--tags', '--prune', 'origin' ],
+            [ 'git', '-c', 'protocol.allow=https', '-C', $dest_dir, 'fetch', '--tags', '--prune', 'origin' ],
             retries => $retries,
             capture => $capture,
         );
@@ -116,14 +161,14 @@ sub git_sync ( $repo_url, $dest_dir, %opts ) {
 
         if ( length $rev ) {
             my $co = run_cmd(
-                [ 'git', '-C', $dest_dir, 'checkout', '--force', $rev ],
+                [ 'git', '-C', $dest_dir, 'checkout', '--force', $rev, '--' ],
                 capture => $capture,
             );
             die "ERROR: git checkout '$rev' failed: $co->{stderr}\n" unless $co->{ok};
         }
         else {
             my $pull = run_cmd(
-                [ 'git', '-C', $dest_dir, 'pull', '--ff-only' ],
+                [ 'git', '-c', 'protocol.allow=https', '-C', $dest_dir, 'pull', '--ff-only' ],
                 retries => $retries,
                 capture => $capture,
             );
@@ -136,13 +181,14 @@ sub git_sync ( $repo_url, $dest_dir, %opts ) {
     else {
         my $parent = dirname($dest_dir);
         make_path($parent) if length($parent) && $parent ne '.' && !-d $parent;
-        my @clone = ( 'git', 'clone', '--depth', '1' );
+        # Security invariant (SEC-03): Restrict git clone (including --recursive submodules) to HTTPS.
+        my @clone = ( 'git', '-c', 'protocol.allow=https', 'clone', '--depth', '1' );
         push @clone, '--recursive' if $recursive;
         push @clone, ( '--', $repo_url, $dest_dir );
 
         # If a specific commit SHA/tag rev is requested, do full clone so checkout works
         if ( length $rev ) {
-            @clone = ( 'git', 'clone' );
+            @clone = ( 'git', '-c', 'protocol.allow=https', 'clone' );
             push @clone, '--recursive' if $recursive;
             push @clone, ( '--', $repo_url, $dest_dir );
         }
@@ -152,7 +198,7 @@ sub git_sync ( $repo_url, $dest_dir, %opts ) {
 
         if ( length $rev ) {
             my $co = run_cmd(
-                [ 'git', '-C', $dest_dir, 'checkout', '--force', $rev ],
+                [ 'git', '-C', $dest_dir, 'checkout', '--force', $rev, '--' ],
                 capture => $capture,
             );
             die "ERROR: git checkout '$rev' failed: $co->{stderr}\n" unless $co->{ok};
@@ -160,8 +206,9 @@ sub git_sync ( $repo_url, $dest_dir, %opts ) {
     }
 
     if ($recursive) {
+        # Security invariant (SEC-03): Enforce HTTPS-only transport on .gitmodules submodules.
         my $sub = run_cmd(
-            [ 'git', '-C', $dest_dir, 'submodule', 'update', '--init', '--recursive' ],
+            [ 'git', '-c', 'protocol.allow=https', '-C', $dest_dir, 'submodule', 'update', '--init', '--recursive' ],
             retries => $retries,
             capture => $capture,
         );

@@ -50,16 +50,24 @@ option fail_fast => (
     doc => 'Abort immediately on the first failed engine',
 );
 
+option verify => (
+    is        => 'ro',
+    negatable => 1,
+    default   => sub { 1 },
+    doc       => 'Require SHA256 digest verification for release_binary engines (default: on)',
+);
+
 sub run ($self) {
     my $app = $self->build_app;
     my $res = $app->build_engines(
-        engine_ids      => $self->split_csv( $self->engines ),
-        skip_build      => $self->skip_build ? 1 : 0,
-        skip_python     => $self->skip_python ? 1 : 0,
-        jobs            => $self->jobs,
-        resume          => $self->resume ? 1 : 0,
-        archive_engines => $self->archive ? 1 : 0,
-        fail_fast       => $self->fail_fast ? 1 : 0,
+        engine_ids       => $self->split_csv( $self->engines ),
+        skip_build       => $self->skip_build ? 1 : 0,
+        skip_python      => $self->skip_python ? 1 : 0,
+        jobs             => $self->jobs,
+        resume           => $self->resume ? 1 : 0,
+        archive_engines  => $self->archive ? 1 : 0,
+        fail_fast        => $self->fail_fast ? 1 : 0,
+        allow_unverified => $self->verify ? 0 : 1,
     );
 
     for my $b ( @{ $res->{built} } ) {

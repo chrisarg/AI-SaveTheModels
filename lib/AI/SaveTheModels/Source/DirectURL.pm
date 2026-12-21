@@ -11,7 +11,7 @@ use File::Spec;
 use Types::Standard qw(InstanceOf Maybe);
 
 use AI::SaveTheModels::HTTP;
-use AI::SaveTheModels::Security qw(assert_https_url is_hf_url safe_filename safe_name);
+use AI::SaveTheModels::Security qw(assert_https_url is_hf_url safe_filename safe_name sanitize_print);
 
 with 'AI::SaveTheModels::Role::Source';
 
@@ -39,7 +39,7 @@ sub _resolve_one_meta ( $self, $url, $sha = '' ) {
     if ( $res && $res->{success} ) {
         my $cl = $res->{headers}{'content-length'};
         $cl = $cl->[-1] if ref($cl) eq 'ARRAY';
-        $sz = $1 + 0 if defined $cl && $cl =~ /\A(\d+)\z/;
+        $sz = $1 + 0 if defined $cl && !ref($cl) && $cl =~ /\A([0-9]+)\z/;
     }
     return ( $sz, lc( $sha // '' ) );
 }
@@ -51,27 +51,47 @@ sub resolve_files ( $self, $model_spec, %opts ) {
 
     my @items;
     if ( @{ $model_spec->files } ) {
+        my %seen_fname;
         for my $f ( @{ $model_spec->files } ) {
             my $url = $f->{url}
               or die "ERROR: Model '$id' file entry requires 'url'.\n";
             assert_https_url($url);
             my $fname = $f->{filename};
             if ( !defined $fname || !length $fname ) {
-                ( my $clean = $url ) =~ s/\?.*\z//;
+                ( my $clean = $url ) =~ s/[?#].*\z//;
                 $fname = basename($clean);
             }
             $fname = safe_filename( $fname, 'file filename' );
             my ( $sz, $sha ) = $self->_resolve_one_meta( $url, $f->{sha256} // '' );
-            push @items, {
+            my $raw_sz = $f->{size} // $sz;
+            my $norm_sz =
+              ( defined($raw_sz) && !ref($raw_sz) && $raw_sz =~ /\A[0-9]+\z/ )
+              ? ( $raw_sz + 0 )
+              : undef;
+            my $dest = File::Spec->catfile( $m_dir, $fname );
+            # Security invariant (SEC-14): Reject conflicting basename/case collisions across files.
+            my $fkey = lc($fname);
+            if ( my $prev = $seen_fname{$fkey} ) {
+                if ( $prev->{url} ne $url || ( $prev->{sha256} // '' ) ne ( $sha // '' ) ) {
+                    die "ERROR: Destination filename collision in model '$id': '"
+                      . sanitize_print($fname) . "' ("
+                      . sanitize_print($url) . " vs "
+                      . sanitize_print( $prev->{url} ) . ").\n";
+                }
+                next;
+            }
+            my $item = {
                 model_id => $id,
                 source   => $self->source_name,
                 repo     => '',
                 rel_path => $fname,
                 url      => $url,
-                dest     => File::Spec->catfile( $m_dir, $fname ),
-                size     => $f->{size} // $sz,
+                dest     => $dest,
+                size     => $norm_sz,
                 sha256   => $sha // '',
             };
+            $seen_fname{$fkey} = $item;
+            push @items, $item;
         }
     }
     else {
@@ -80,7 +100,7 @@ sub resolve_files ( $self, $model_spec, %opts ) {
         assert_https_url($url);
         my $fname = $model_spec->filename;
         if ( !defined $fname || !length $fname ) {
-            ( my $clean = $url ) =~ s/\?.*\z//;
+            ( my $clean = $url ) =~ s/[?#].*\z//;
             $fname = basename($clean);
         }
         $fname = safe_filename( $fname, 'direct_url filename' );

@@ -10,7 +10,7 @@ use CLI::Osprey desc => 'Export, verify, or generate Ed25519 keys for offline we
 use File::Spec;
 
 use AI::SaveTheModels::Integrity::Manifest;
-use AI::SaveTheModels::Security qw(atomic_write_raw);
+use AI::SaveTheModels::Security qw(atomic_write_raw sanitize_print);
 
 with 'AI::SaveTheModels::CLI::Role::CommonOpts';
 
@@ -63,21 +63,27 @@ sub run ($self) {
 
     if ( $action eq 'verify' ) {
         my $mf = $self->manifest // $self->out // File::Spec->catfile( $app->models_dir, 'manifest.json' );
-        if ( defined $self->public_key ) {
-            my $sig_ok = AI::SaveTheModels::Integrity::Manifest->verify_manifest_signature(
-                $mf, $self->public_key
+        # Security invariant (SEC-12): Verify signature and decode manifest in a single read
+        # inside audit_offline to eliminate multi-read manifest TOCTOU windows.
+        local $@;
+        my $rep = eval {
+            $app->verify(
+                offline    => 1,
+                manifest   => $mf,
+                public_key => $self->public_key,
             );
-            if ( !$sig_ok ) {
-                warn "ERROR: Ed25519 signature verification FAILED for $mf\n";
-                return 1;
-            }
-            print "==> Ed25519 signature OK for $mf\n";
+        };
+        if ( my $err = $@ ) {
+            warn sanitize_print($err) . "\n";
+            return 1;
         }
-        my $rep = $app->verify(
-            offline    => 1,
-            manifest   => $mf,
-            public_key => $self->public_key,
-        );
+        print "==> Ed25519 signature OK for $mf\n" if defined $self->public_key;
+        for my $w ( @{ $rep->{warnings} // [] } ) {
+            warn "WARN: " . sanitize_print($w) . "\n";
+        }
+        if ( @{ $rep->{unlisted} // [] } ) {
+            warn "WARN: " . scalar( @{ $rep->{unlisted} } ) . " unlisted file(s) present in models_dir.\n";
+        }
         my $c = $rep->{counts};
         printf "==> Manifest audit: PASS=%d FAIL=%d MISSING=%d NO_HASH=%d\n",
           $c->{PASS}, $c->{FAIL}, $c->{MISSING}, $c->{NO_HASH};

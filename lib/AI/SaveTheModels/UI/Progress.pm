@@ -11,10 +11,11 @@ use Log::Any qw($log);
 use Term::ANSIColor qw(colored);
 use Term::ProgressBar ();
 use Time::HiRes qw(time);
-use Types::Standard qw(Bool HashRef Int Num Str);
+use Types::Standard qw(Bool HashRef Int Str);
 
 use AI::SaveTheModels::Platform qw(ansi_ok term_cols);
 use AI::SaveTheModels::Security qw(sanitize_print);
+use AI::SaveTheModels::Types qw(FiniteNonNegNum);
 
 has label => (
     is      => 'ro',
@@ -52,15 +53,16 @@ has fail_count => (
     default => sub { 0 },
 );
 
+# Security invariant (SEC-16): Reject NaN/Inf/negative values in byte counters.
 has total_bytes => (
     is      => 'rw',
-    isa     => Num,
+    isa     => FiniteNonNegNum,
     default => sub { 0 },
 );
 
 has done_bytes => (
     is      => 'rw',
-    isa     => Num,
+    isa     => FiniteNonNegNum,
     default => sub { 0 },
 );
 

@@ -1,0 +1,1 @@
+{"version":5,"vars":[{"containerName":"main::","kind":13,"name":"$VERSION","definition":"our","line":5},{"line":5,"name":"Builder","containerName":"AI::SaveTheModels::Role","kind":2},{"line":9,"name":"requires","kind":12},{"name":"requires","line":10,"kind":12},{"kind":12,"line":11,"name":"requires"},{"line":12,"name":"requires","kind":12}]}

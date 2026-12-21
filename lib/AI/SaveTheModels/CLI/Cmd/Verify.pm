@@ -8,6 +8,8 @@ use v5.36;
 use Moo;
 use CLI::Osprey desc => 'Deep on-disk SHA256 integrity audit (online or air-gapped --offline)';
 
+use AI::SaveTheModels::Security qw(sanitize_print);
+
 with 'AI::SaveTheModels::CLI::Role::CommonOpts';
 
 option offline => (
@@ -46,19 +48,39 @@ option models => (
     doc    => 'Comma-separated specific model IDs to audit online',
 );
 
+option strict => (
+    is  => 'ro',
+    doc => 'Fail offline audit if unlisted extra files are present in --models-dir',
+);
+
 sub run ($self) {
     my $app = $self->build_app;
     my $rep = $app->verify(
         offline => $self->offline ? 1 : 0,
         ( defined $self->manifest   ? ( manifest   => $self->manifest )   : () ),
         ( defined $self->public_key ? ( public_key => $self->public_key ) : () ),
+        strict => $self->strict ? 1 : 0,
         tiers  => $self->split_csv( $self->tiers ),
         models => $self->split_csv( $self->models ),
         ( defined $self->source ? ( verify_sources => $self->split_csv( $self->source ) ) : () ),
     );
 
+    # Security invariant (SEC-15): Sanitize untrusted manifest/remote fields before terminal output.
+    for my $w ( @{ $rep->{warnings} // [] } ) {
+        warn "WARN: " . sanitize_print($w) . "\n";
+    }
     for my $r ( @{ $rep->{results} } ) {
-        printf "[%-7s] %s/%s (%s)\n", $r->{status}, $r->{model_id}, $r->{rel_path}, $r->{detail};
+        printf "[%-7s] %s/%s (%s)\n",
+          sanitize_print( $r->{status} ),
+          sanitize_print( $r->{model_id} ),
+          sanitize_print( $r->{rel_path} ),
+          sanitize_print( $r->{detail} );
+    }
+    if ( @{ $rep->{unlisted} // [] } ) {
+        warn "WARN: " . scalar( @{ $rep->{unlisted} } ) . " unlisted file(s) present in models_dir:\n";
+        for my $u ( @{ $rep->{unlisted} } ) {
+            warn "  [UNLISTED] " . sanitize_print($u) . "\n";
+        }
     }
     my $c = $rep->{counts};
     printf "==> Verify (%s) summary: PASS=%d FAIL=%d MISSING=%d NO_HASH=%d\n",

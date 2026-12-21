@@ -7,12 +7,11 @@ use v5.36;
 
 use Moo;
 use File::Spec;
-use Text::ParseWords qw(shellwords);
 
 use AI::SaveTheModels::Builder::Alien;
 use AI::SaveTheModels::Builder::Command qw(resolve_build_binary);
 use AI::SaveTheModels::Platform qw(find_tool);
-use AI::SaveTheModels::Security qw(validate_host validate_port);
+use AI::SaveTheModels::Security qw(parse_model_flags validate_host validate_port);
 
 with 'AI::SaveTheModels::Role::Engine';
 
@@ -70,13 +69,15 @@ sub build_launch_cmd ( $self, $spec, $model_spec, $installed_entry, $base_dir, %
     my $port = validate_port( $opts{port} // $ENV{PORT} );
 
     my $raw_flags = $installed_entry->{flags} // $model_spec->flags // '';
-    $raw_flags =~ s/\{host\}/$host/g;
-    $raw_flags =~ s/\{port\}/$port/g;
-    my @flags = shellwords($raw_flags);
+    # Security invariant (SEC-13): Parse shellwords before {host}/{port} substitution,
+    # fail on unbalanced quotes, and block --host/--port overrides inside catalog flags.
+    my @flags = parse_model_flags(
+        $raw_flags,
+        forbid_bind_flags => 1,
+        vars              => { host => $host, port => "$port" },
+    );
 
-    my @cmd = ( $exe, '--model', $model_path, @flags );
-    push @cmd, ( '--host', $host ) unless grep { $_ eq '--host' || /\A--host=/ } @flags;
-    push @cmd, ( '--port', "$port" ) unless grep { $_ eq '--port' || /\A--port=/ } @flags;
+    my @cmd = ( $exe, '--model', $model_path, @flags, '--host', $host, '--port', "$port" );
     push @cmd, @{ $opts{extra_args} // [] };
 
     return \@cmd;

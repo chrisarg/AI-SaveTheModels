@@ -1,0 +1,117 @@
+### DOC_SYNC_NOTES (From Security Remediation Pass 2)
+
+- **Modified Source Files (39 files):**
+  - `bin/stm`
+  - `lib/AI/SaveTheModels.pm`
+  - `lib/AI/SaveTheModels/Builder/Alien.pm`
+  - `lib/AI/SaveTheModels/Builder/CMake.pm`
+  - `lib/AI/SaveTheModels/Builder/Cargo.pm`
+  - `lib/AI/SaveTheModels/Builder/Command.pm`
+  - `lib/AI/SaveTheModels/Builder/Make.pm`
+  - `lib/AI/SaveTheModels/Builder/PythonVenv.pm`
+  - `lib/AI/SaveTheModels/Builder/ReleaseBinary.pm`
+  - `lib/AI/SaveTheModels/CLI/Cmd/Build.pm`
+  - `lib/AI/SaveTheModels/CLI/Cmd/List.pm`
+  - `lib/AI/SaveTheModels/CLI/Cmd/Manifest.pm`
+  - `lib/AI/SaveTheModels/CLI/Cmd/Scan.pm`
+  - `lib/AI/SaveTheModels/CLI/Cmd/Verify.pm`
+  - `lib/AI/SaveTheModels/CLI/Role/CommonOpts.pm`
+  - `lib/AI/SaveTheModels/Catalog/Installed.pm`
+  - `lib/AI/SaveTheModels/Config/Loader.pm`
+  - `lib/AI/SaveTheModels/Config/Profiles.pm`
+  - `lib/AI/SaveTheModels/Downloader/HTTPTiny.pm`
+  - `lib/AI/SaveTheModels/Engine/Generic.pm`
+  - `lib/AI/SaveTheModels/Engine/LlamaCpp.pm`
+  - `lib/AI/SaveTheModels/Engine/PythonVenv.pm`
+  - `lib/AI/SaveTheModels/Engine/StableDiffusionCpp.pm`
+  - `lib/AI/SaveTheModels/Engine/Strata.pm`
+  - `lib/AI/SaveTheModels/Engine/WhisperCpp.pm`
+  - `lib/AI/SaveTheModels/HTTP.pm`
+  - `lib/AI/SaveTheModels/Integrity/Auditor.pm`
+  - `lib/AI/SaveTheModels/Integrity/Ledger.pm`
+  - `lib/AI/SaveTheModels/Integrity/Manifest.pm`
+  - `lib/AI/SaveTheModels/Platform.pm`
+  - `lib/AI/SaveTheModels/Remover.pm`
+  - `lib/AI/SaveTheModels/Security.pm`
+  - `lib/AI/SaveTheModels/Source/DirectURL.pm`
+  - `lib/AI/SaveTheModels/Source/HuggingFace.pm`
+  - `lib/AI/SaveTheModels/Source/TheAIDB.pm`
+  - `lib/AI/SaveTheModels/Transfer/Pool.pm`
+  - `lib/AI/SaveTheModels/Transfer/Worker.pm`
+  - `lib/AI/SaveTheModels/Types.pm`
+  - `lib/AI/SaveTheModels/UI/Progress.pm`
+
+- **Changed Defaults / Hardening Behavior:**
+  - `SEC-01`: `Builder::ReleaseBinary` now requires a pinned 64-hex `sha256` digest by default (override via `allow_unverified => 1` or `--no-verify` on `stm build` / `stm pull`); strips both `?query` and `#fragment` from `release_url`; enforces `safe_filename` + `rel_to_local` containment for release binaries and `Builder::Alien` resolution; installs non-tarball binaries atomically with `O_NOFOLLOW` read and `fchmod 0755`.
+  - `SEC-02`: `Platform::resolve_tool_with_source` ignores `.` and relative entries in `File::Spec->path()` (preventing CWD hijacking on Windows and POSIX) and strips trailing spaces/dots before rejecting `.bat`/`.cmd` shims on Windows.
+  - `SEC-03`: Default-deny guardrails (overridable via global `--trust-config` / `trust_config => 1` on `AI::SaveTheModels`) block sensitive `engines[].env` overrides (`LD_*`, `DYLD_*`, `PATH`, `PERL*`, `PYTHON*`, `GIT_*`, `RUSTC*`, `CARGO_*`, `CMAKE_*`, `MAKE*`, `SSL_*`, `CURL_*`, proxies, `SHELL`, `BASH_ENV`, `ENV`, `IFS`), unsafe CMake/Cargo/Make script or wrapper flags, non-standard URL/VCS/local-path pip specs in `torch_pkgs`/`extra_pkgs`, and `system_tool` / path-qualified / out-of-tree `Engine::Generic` binaries. `git_sync` always passes `-c protocol.allow=https`, verifies existing `origin` remote matches configured `repo`, and terminates `git checkout --force <rev> --`. `Engine::Generic` performs single-pass placeholder expansion.
+  - `SEC-04`: `Builder::Alien` and `Platform::_probe_alien_module` restrict dynamic module loading strictly to the `Alien::*` namespace with ASCII package syntax and block `eval { require $mod_file; 1 }` (also replacing string `eval` in `AI::SaveTheModels::doctor`).
+  - `SEC-05`: Relative `sources.theaidb.cache_dir` paths are anchored under user-owned `base_dir` (never CWD). `TheAIDB::ingest_signed_export` persists both `verified_export.json` and `verified_export.json.sig` with mode `0600` (refusing symlink `cache_dir`), and `fetch_file_manifest` trusts local `verified_export.json` only when Ed25519 signature verification succeeds against `public_key` (or `trust_unsigned_cache => 1` is explicitly enabled).
+  - `SEC-06`: `Config::Profiles::share_dir` no longer falls back to CWD `./share`, walks at most 5 parent hops from `realpath` of `Profiles.pm`, and validates non-symlinked `share/` containing `profiles/cpu-only.yaml` and `catalogs/default.yaml`.
+  - `SEC-07`: Cross-platform Windows segment safety (`is_unsafe_win_segment`) rejects NTFS ADS colons (`:`), Windows reserved device names (`CON`, `PRN`, `AUX`, `NUL`, `CONIN$`, `CONOUT$`, `COM1`–`9`, `LPT1`–`9`, superscript `¹²³`), trailing dots/spaces, and Win32 wildcards/illegal characters in `safe_filename`, `rel_to_local`, `safe_name`, `safe_repo`, `Types::SafeId`, `Types::SafeFilename`, and `Types::RepoSlug` (while continuing to allow interior spaces in filenames).
+  - `SEC-08`: `Builder::ReleaseBinary::_extract_tar_safely` streams tar entries via `Archive::Tar->iter` with configurable limits (`max_files => 10_000`, `max_entry_bytes => 1 GiB`, `max_total_bytes => 4 GiB`) and rejects symlinks, hardlinks, FIFOs, character/block devices, and sockets.
+  - `SEC-09`: `HTTP` resolves RFC 3986 protocol-relative `//host/...` redirects to `https://host/...` (rejecting `///...`), enforces `max_response_bytes` (default 64 MiB, configurable per request via `max_bytes`) on non-streaming buffered responses, surfaces `HTTP::Tiny` status `599` TLS/callback diagnostics in `HTTP::get_json` and `Downloader::HTTPTiny`, and avoids retrying deterministic `599` TLS/symlink/size-limit failures.
+  - `SEC-10`: `Remover::_delete_tree_bottom_up` uses single-pass anchored `_delete_dir_anchored` (`lstat` immediately before each action, never recursing into or calling `chmod` on symlinks, pre/post `(dev, ino)` check before `rmdir` on POSIX).
+  - `SEC-11`: Atomic `sysopen_nosymlink_ro` / `sysopen_nosymlink_wo` (`O_NOFOLLOW` + `-f $fh`) used in `Downloader::HTTPTiny`, `Transfer::Pool`, `Integrity::Ledger`, `Integrity::Manifest`, `Catalog::Installed`, `Source::TheAIDB`, and `Config::Loader`; `fchmod` on open descriptors used in `atomic_write_raw`, `make_hf_curl_cfg` (before writing Bearer token), and `acquire_lock`.
+  - `SEC-12`: Single-read `Manifest->load_and_verify_manifest` eliminates multi-read signature TOCTOU; symlink key/sig files fail with an explicit refusal error; `Auditor::audit_offline` fails on empty `files: []` manifests unless `allow_empty => 1`, warns if adjacent `.sig` is unverified when `--public-key` is omitted, and reports unlisted extra files in `models_dir` (failing when `strict => 1` / `--strict`).
+  - `SEC-13`: `Security::parse_model_flags` fails closed on unbalanced quotes, rejects `--host`/`--port` inside catalog `flags` for server engines (`LlamaCpp` server, `WhisperCpp` server, `Strata`, and exported `run_model.pl` `llm`/`strata`), and substitutes `{host}`/`{port}` post-`shellwords`. Exported `run_model.pl` enforces `\A[0-9]+\z` and `int($port)` in `checked_host_port`.
+  - `SEC-14`: `Transfer::Pool::_normalize_queue` and `Source::DirectURL` detect exact and case-folded destination collisions (protecting Windows/macOS filesystems and conflicting duplicate entries).
+  - `SEC-15`: `sanitize_print` and `has_bidi_or_c1` strip/reject C0, C1 (`U+0080`–`U+009F`), and Unicode Bidi override/isolate characters across both decoded UTF-8 and raw byte strings without corrupting valid UTF-8 multibyte continuation bytes; terminal output in `CLI::Cmd::List`, `Verify`, `Scan`, `Manifest`, `Auditor`, `HTTP`, `Source::*`, and bounded `acquire_lock` PID reads are sanitized.
+  - `SEC-16`: ASCII-only `[0-9]` digits enforced in `validate_port`, `Types::PortNumber`, `bin/stm`, `Platform`, `Source::HuggingFace`, and `Source::DirectURL`; `Types::FiniteNonNegNum` rejects `NaN`/`Inf`/`-Inf` across `HTTP`, `Transfer::Pool`, `Transfer::Worker`, and `UI::Progress`; remote and manifest `size` values are strictly validated as non-negative ASCII integers.
+  - `SEC-17`: `Transfer::Pool` probes `curl` before creating private temp dirs, cleans `_cfg_dir` on early return and in `DESTROY` (`local ($!, $?, $@, $^E)`), localizes `($!, $^E)` in `%SIG` handlers (`Pool.pm`, `Remover.pm`), and rejects all ASCII control bytes `[\x00-\x1f\x7f]` in `HF_TOKEN`.
+  - `SEC-18`: `Config::Loader` caps config size at 16 MiB, enables `YAML::PP` `cyclic_refs => 'fatal', duplicate_keys => 0`, and enforces a recursive nesting depth (64) and expanded node budget (100,000) to block exponential YAML alias DAG bombs.
+
+- **Added / Changed CLI Flags (`CLI::Osprey` / `GetOptions`):**
+  - Global (`AI::SaveTheModels::CLI::Role::CommonOpts`): `--trust-config` (boolean, default: off) — allows config-defined build script flags, sensitive env overrides, URL/VCS pip specs, and external `Generic` binaries.
+  - `stm build` (`AI::SaveTheModels::CLI::Cmd::Build`): `--verify` / `--no-verify` (negatable boolean, default: on / `1`) — require SHA256 digest verification for `release_binary` engines.
+  - `stm verify` (`AI::SaveTheModels::CLI::Cmd::Verify`): `--strict` (boolean, default: off) — fail offline audit if unlisted extra files exist in `--models-dir`.
+
+- **New Actionable Error Diagnostics:**
+  - `ERROR: Engine '<id>' (release_binary) requires a 64-hex 'sha256' digest in ai_config.yaml for supply-chain verification (pass --no-verify to override).`
+  - `ERROR: Refusing sensitive engine environment variable '<key>' from config (pass --trust-config to allow).`
+  - `ERROR: Refusing unsafe CMake variable/flag '<tok>' from config (pass --trust-config to allow).`
+  - `ERROR: Refusing unsafe Cargo flag '<tok>' from config (pass --trust-config to allow).`
+  - `ERROR: Refusing unsafe Make argument/variable/target '<tok>' from config (pass --trust-config to allow).`
+  - `ERROR: Refusing non-standard Python package spec '<spec>' (URL, VCS, or local path specs require --trust-config).`
+  - `ERROR: Generic engine '<id>' uses 'system_tool' execution / specifies a path-qualified binary / binary resolves outside managed engine directory ... (requires --trust-config).`
+  - `ERROR: Existing git checkout '<dir>' has origin '<cur>' which does not match configured repo '<repo>'.`
+  - `ERROR: Unsafe Alien module name '<mod>' (must be in the Alien::* namespace).`
+  - `ERROR: Refusing link or special device entry '<name>' in release archive.` / `exceeds maximum entry count` / `exceeds size limit` / `exceeds total extracted size limit`.
+  - `ERROR: HTTP response exceeded maximum allowed size (<n> bytes)` and surfaced `HTTP 599 (...): <TLS/callback diagnostic>`.
+  - `ERROR: Refusing symlink Ed25519 <kind> key/signature file '<path>'`.
+  - `WARN: Detached signature '<path>.sig' exists alongside manifest, but --public-key was not supplied (signature not verified).`
+  - `Offline manifest contains zero file entries (pass allow_empty => 1 to allow).`
+  - `ERROR: Unbalanced quotes in model flags: '...'` and `ERROR: Refusing network bind flag '<tok>' in model flags; use --host/--port or HOST/PORT instead.`
+  - `ERROR: Conflicting queue destination collision / Destination filename collision ...`
+  - `ERROR: Config file/YAML exceeds maximum allowed size (16777216 bytes)` / `exceeds maximum nesting depth (64)` / `exceeds maximum expanded node budget (100000)`.
+
+- **Added `# Security invariant (SEC-XX):` Comments (Preserve):**
+  - `bin/stm` (`SEC-16`)
+  - `lib/AI/SaveTheModels.pm`: `trust_config`, `_build_sources`, `doctor`, `measure_size` (`SEC-03`, `SEC-04`, `SEC-05`, `SEC-16`)
+  - `lib/AI/SaveTheModels/Security.pm`: `has_bidi_or_c1`, `is_unsafe_win_segment`, `sanitize_print`, `parse_model_flags`, `sysopen_nosymlink_ro`, `sysopen_nosymlink_wo`, `atomic_write_raw`, `make_hf_curl_cfg`, `validate_port` (`SEC-07`, `SEC-11`, `SEC-13`, `SEC-15`, `SEC-16`, `SEC-17`)
+  - `lib/AI/SaveTheModels/Types.pm`: `FiniteNonNegNum`, `SafeFilename`, `PortNumber` (`SEC-07`, `SEC-15`, `SEC-16`)
+  - `lib/AI/SaveTheModels/Platform.pm`: `_is_win_batch_shim`, `_probe_alien_module`, `resolve_tool_with_source`, `acquire_lock` (`SEC-02`, `SEC-04`, `SEC-11`, `SEC-15`)
+  - `lib/AI/SaveTheModels/Builder/ReleaseBinary.pm`: `_extract_tar_safely`, `install` (`SEC-01`, `SEC-08`)
+  - `lib/AI/SaveTheModels/Builder/Alien.pm`: `_load_alien_module`, `resolve_alien_binary` (`SEC-01`, `SEC-02`, `SEC-04`)
+  - `lib/AI/SaveTheModels/Builder/Command.pm`: `validate_engine_env`, `git_sync` (`SEC-03`)
+  - `lib/AI/SaveTheModels/Builder/CMake.pm`: `_validate_cmake_flags` (`SEC-03`)
+  - `lib/AI/SaveTheModels/Builder/Cargo.pm`: `_validate_cargo_flags` (`SEC-03`)
+  - `lib/AI/SaveTheModels/Builder/Make.pm`: `_validate_make_args` (`SEC-03`)
+  - `lib/AI/SaveTheModels/Builder/PythonVenv.pm`: `_validate_pkg_list` (`SEC-03`)
+  - `lib/AI/SaveTheModels/Engine/Generic.pm`: `resolve_binary`, `build_launch_cmd` (`SEC-03`)
+  - `lib/AI/SaveTheModels/Engine/Strata.pm`, `LlamaCpp.pm`, `WhisperCpp.pm`: `build_launch_cmd` (`SEC-13`)
+  - `lib/AI/SaveTheModels/Catalog/Installed.pm`: `export_standalone_launcher` (`SEC-13`)
+  - `lib/AI/SaveTheModels/Config/Profiles.pm`: `_is_valid_share_dir`, `share_dir` (`SEC-06`)
+  - `lib/AI/SaveTheModels/Config/Loader.pm`: `_slurp_config_file`, `load_string`, `_check_yaml_complexity` (`SEC-11`, `SEC-18`)
+  - `lib/AI/SaveTheModels/HTTP.pm`: `timeout`, `max_response_bytes`, `_headers_for_url`, `_resolve_redirect`, `request`, `get_json` (`SEC-09`, `SEC-15`, `SEC-16`, `SEC-17`)
+  - `lib/AI/SaveTheModels/Downloader/HTTPTiny.pm`: `download_file` (`SEC-09`, `SEC-11`)
+  - `lib/AI/SaveTheModels/Source/TheAIDB.pm`, `HuggingFace.pm`, `DirectURL.pm`: `_normalize_manifest_files`, `fetch_file_manifest`, `ingest_signed_export`, `list_files_recursive`, `resolve_files` (`SEC-05`, `SEC-14`, `SEC-16`)
+  - `lib/AI/SaveTheModels/Integrity/Ledger.pm`, `Manifest.pm`, `Auditor.pm`: `sha256_file`, `_load_key`, `_decode_sig`, `_validate_manifest_data`, `load_and_verify_manifest`, `_audit_local_file`, `audit_offline` (`SEC-11`, `SEC-12`, `SEC-15`, `SEC-16`)
+  - `lib/AI/SaveTheModels/Transfer/Pool.pm`, `Worker.pm`, `UI/Progress.pm`: attributes, `DESTROY`, `_build_downloader`, `_normalize_queue`, `_run_batch_async`, `run` (`SEC-11`, `SEC-14`, `SEC-16`, `SEC-17`)
+  - `lib/AI/SaveTheModels/Remover.pm`: `_delete_dir_anchored`, `execute` (`SEC-10`, `SEC-17`)
+  - `lib/AI/SaveTheModels/CLI/Cmd/List.pm`, `Manifest.pm`, `Scan.pm`, `Verify.pm`: `run` (`SEC-12`, `SEC-15`)
+
+- **Dependency / Perl Floor Notes:**
+  - Minimum Perl floor remains strictly `5.36` (`use v5.36;`).
+  - Zero new CPAN dependencies were introduced; all fixes use core Perl 5.36+ modules (`Fcntl`, `Errno`, `POSIX`, `Scalar::Util`, `Text::ParseWords`, `Archive::Tar`) and modules already declared in `dist.ini`.
+  - `SECURITY_AUDIT.md` (`## Deferred & Accepted Risks`) updated to reflect all 18 findings (`SEC-01`–`SEC-18`) approved and remediated with `DEFER: NONE` and `ACCEPT RISK: NONE`.

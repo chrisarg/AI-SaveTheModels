@@ -41,6 +41,11 @@ option quiet => (
     doc => 'Suppress non-essential progress output',
 );
 
+option trust_config => (
+    is  => 'ro',
+    doc => 'Allow config-defined build script flags, sensitive env overrides, URL pip packages, and external Generic binaries',
+);
+
 sub _opt_or_parent ( $self, $attr, $default = undef ) {
     my $val = $self->$attr;
     return $val if defined $val;
@@ -74,13 +79,18 @@ sub effective_quiet ($self) {
     return $self->_opt_or_parent( 'quiet', 0 ) ? 1 : 0;
 }
 
+sub effective_trust_config ($self) {
+    return $self->_opt_or_parent( 'trust_config', 0 ) ? 1 : 0;
+}
+
 sub build_app ( $self, %extra ) {
     return AI::SaveTheModels->new(
-        config_file => $self->effective_config,
-        base_dir    => $self->effective_dir,
-        models_dir  => $self->effective_models_dir,
-        timeout     => $self->effective_timeout,
-        quiet       => $self->effective_quiet,
+        config_file  => $self->effective_config,
+        base_dir     => $self->effective_dir,
+        models_dir   => $self->effective_models_dir,
+        timeout      => $self->effective_timeout,
+        quiet        => $self->effective_quiet,
+        trust_config => $self->effective_trust_config,
         %extra,
     );
 }

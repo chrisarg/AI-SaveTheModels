@@ -8,11 +8,11 @@ use v5.36;
 use Moo;
 use File::Find qw(find);
 use File::Spec;
-use Text::ParseWords qw(shellwords);
 
 use AI::SaveTheModels::Builder::Alien;
 use AI::SaveTheModels::Builder::Command qw(resolve_build_binary);
 use AI::SaveTheModels::Platform qw(find_tool);
+use AI::SaveTheModels::Security qw(parse_model_flags);
 
 with 'AI::SaveTheModels::Role::Engine';
 
@@ -107,7 +107,7 @@ sub build_launch_cmd ( $self, $spec, $model_spec, $installed_entry, $base_dir, %
         @model_args = ( '-m', $installed_entry->{default} // '' );
     }
 
-    my @flags = shellwords( $installed_entry->{flags} // $model_spec->flags // '' );
+    my @flags = parse_model_flags( $installed_entry->{flags} // $model_spec->flags // '' );
     return [ $exe, @model_args, @flags, '-p', $prompt, '-o', $out, @extra ];
 }
 

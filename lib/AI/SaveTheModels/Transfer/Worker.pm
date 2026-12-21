@@ -6,8 +6,10 @@ use v5.36;
 # VERSION
 
 use Moo;
+use POSIX qw(isfinite);
+use Scalar::Util qw(looks_like_number);
 use Time::HiRes qw(sleep);
-use Types::Standard qw(Bool Int Num);
+use Types::Standard qw(Bool Int);
 
 use AI::SaveTheModels::Integrity::Ledger;
 use AI::SaveTheModels::Security qw(
@@ -15,6 +17,7 @@ use AI::SaveTheModels::Security qw(
   atomic_replace
   file_size_nosymlink
 );
+use AI::SaveTheModels::Types qw(FiniteNonNegNum);
 
 has verify => (
     is      => 'ro',
@@ -26,12 +29,18 @@ has retries => (
     is      => 'ro',
     isa     => Int,
     default => sub { 5 },
-    coerce  => sub { my $v = int( $_[0] // 5 ); $v < 1 ? 1 : $v },
+    # Security invariant (SEC-16): Reject NaN/Inf/refs in retries and backoff_base.
+    coerce  => sub {
+        return 5 unless defined $_[0];
+        return $_[0] if ref( $_[0] ) || !looks_like_number( $_[0] ) || !isfinite( $_[0] );
+        my $v = int( $_[0] );
+        return $v < 1 ? 1 : $v;
+    },
 );
 
 has backoff_base => (
     is      => 'ro',
-    isa     => Num,
+    isa     => FiniteNonNegNum,
     default => sub { 5 },
 );
 

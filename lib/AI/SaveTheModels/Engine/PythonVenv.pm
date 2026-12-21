@@ -6,10 +6,10 @@ use v5.36;
 # VERSION
 
 use Moo;
-use Text::ParseWords qw(shellwords);
 
 use AI::SaveTheModels::Builder::PythonVenv;
 use AI::SaveTheModels::Platform qw(is_exe);
+use AI::SaveTheModels::Security qw(parse_model_flags);
 
 with 'AI::SaveTheModels::Role::Engine';
 
@@ -32,7 +32,7 @@ sub build_launch_cmd ( $self, $spec, $model_spec, $installed_entry, $base_dir, %
     my @extra     = @{ $opts{extra_args} // [] };
 
     if (@extra) {
-        my @flags = shellwords( $installed_entry->{flags} // $model_spec->flags // '' );
+        my @flags = parse_model_flags( $installed_entry->{flags} // $model_spec->flags // '' );
         return [ $vpy, @flags, @extra ];
     }
 

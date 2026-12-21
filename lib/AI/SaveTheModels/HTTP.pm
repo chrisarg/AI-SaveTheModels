@@ -10,28 +10,42 @@ use Feature::Compat::Try;
 use HTTP::Tiny;
 use IO::Socket::SSL ();
 use JSON::MaybeXS qw(decode_json);
+use POSIX qw(isfinite);
+use Scalar::Util qw(looks_like_number);
 use Time::HiRes qw(sleep);
-use Types::Standard qw(Int Maybe Num Object Str);
+use Types::Standard qw(Int Maybe Object Str);
 
 use AI::SaveTheModels::Security qw(assert_https_url is_hf_url is_https_url sanitize_print);
+use AI::SaveTheModels::Types qw(FiniteNonNegNum);
 
 has timeout => (
     is      => 'ro',
     isa     => Int,
     default => sub { 30 },
-    coerce  => sub { my $v = int( $_[0] // 30 ); $v < 5 ? 5 : $v },
+    # Security invariant (SEC-16): Guard coercion against refs/NaN/Inf before int().
+    coerce  => sub {
+        return 30 unless defined $_[0];
+        return $_[0] if ref( $_[0] ) || !looks_like_number( $_[0] ) || !isfinite( $_[0] );
+        my $v = int( $_[0] );
+        return $v < 5 ? 5 : $v;
+    },
 );
 
 has retries => (
     is      => 'ro',
     isa     => Int,
     default => sub { 3 },
-    coerce  => sub { my $v = int( $_[0] // 3 ); $v < 1 ? 1 : $v },
+    coerce  => sub {
+        return 3 unless defined $_[0];
+        return $_[0] if ref( $_[0] ) || !looks_like_number( $_[0] ) || !isfinite( $_[0] );
+        my $v = int( $_[0] );
+        return $v < 1 ? 1 : $v;
+    },
 );
 
 has backoff_base => (
     is      => 'ro',
-    isa     => Num,
+    isa     => FiniteNonNegNum,
     default => sub { 1 },
 );
 
@@ -39,6 +53,14 @@ has max_redirects => (
     is      => 'ro',
     isa     => Int,
     default => sub { 5 },
+);
+
+# Security invariant (SEC-09): Cap in-memory buffered HTTP response size (default 64 MiB)
+# to prevent OOM DoS from untrusted or compromised metadata API endpoints.
+has max_response_bytes => (
+    is      => 'ro',
+    isa     => Int,
+    default => sub { 64 * 1024 * 1024 },
 );
 
 has hf_token => (
@@ -72,8 +94,9 @@ sub _headers_for_url ( $self, $url, $extra = {} ) {
     my %hdr = ( %{$extra} );
     if ( is_hf_url($url) && defined $self->hf_token && length $self->hf_token ) {
         my $tok = $self->hf_token;
+        # Security invariant (SEC-17): Reject all ASCII control bytes in Bearer tokens.
         die "ERROR: HF_TOKEN contains invalid control characters.\n"
-          if $tok =~ /[\x00\r\n]/;
+          if $tok =~ /[\x00-\x1f\x7f]/;
         $hdr{Authorization} = "Bearer $tok";
     }
     return \%hdr;
@@ -82,6 +105,10 @@ sub _headers_for_url ( $self, $url, $extra = {} ) {
 sub _resolve_redirect ( $base_url, $location ) {
     return unless defined $location && length $location;
     return $location if $location =~ m{\Ahttps?://}i;
+    # Security invariant (SEC-09): Resolve RFC 3986 protocol-relative //host redirects
+    # to https://host before checking origin-relative /path so cross-origin auth is stripped.
+    return if $location =~ m{\A///};
+    return 'https:' . $location if $location =~ m{\A//[^/]};
     if ( $base_url =~ m{\A(https://[^/]+)(/.*)?\z}i ) {
         my ( $origin, $path ) = ( $1, $2 // '/' );
         if ( $location =~ m{\A/} ) {
@@ -100,6 +127,7 @@ sub request ( $self, $method, $url, %opts ) {
     $max_attempts = 1 if $max_attempts < 1;
     my $extra_headers = $opts{headers} // {};
     my $data_cb       = $opts{data_callback};
+    my $max_bytes     = exists $opts{max_bytes} ? $opts{max_bytes} : $self->max_response_bytes;
 
     my $last_res;
     for my $attempt ( 1 .. $max_attempts ) {
@@ -112,9 +140,44 @@ sub request ( $self, $method, $url, %opts ) {
             my $req_opts = {
                 headers => $self->_headers_for_url( $cur_url, $extra_headers ),
             };
-            $req_opts->{data_callback} = $data_cb if defined $data_cb;
+
+            my $buf       = '';
+            my $cb_called = 0;
+            my $bounded   = ( !defined($data_cb) && uc($method) ne 'HEAD' && defined($max_bytes) && $max_bytes > 0 ) ? 1 : 0;
+
+            if ( defined $data_cb ) {
+                $req_opts->{data_callback} = $data_cb;
+            }
+            elsif ($bounded) {
+                # Security invariant (SEC-09): Enforce streaming byte cap on buffered responses.
+                $req_opts->{data_callback} = sub ( $chunk, $response ) {
+                    $cb_called = 1;
+                    my $st = $response->{status} // 0;
+                    return if $st >= 300 && $st < 400;
+                    if ( length($buf) + length($chunk) > $max_bytes ) {
+                        die "ERROR: HTTP response exceeded maximum allowed size ($max_bytes bytes)\n";
+                    }
+                    $buf .= $chunk;
+                };
+            }
 
             $res = $self->ua->request( $method, $cur_url, $req_opts );
+
+            if ($bounded) {
+                my $st = $res->{status} // 0;
+                if ( $cb_called && $st != 599 ) {
+                    $res->{content} = $buf;
+                }
+                elsif ( !$cb_called && $st != 599 && length( $res->{content} // '' ) > $max_bytes ) {
+                    $res = {
+                        success => 0,
+                        status  => 599,
+                        reason  => 'Internal Exception',
+                        headers => {},
+                        content => "ERROR: HTTP response exceeded maximum allowed size ($max_bytes bytes)\n",
+                    };
+                }
+            }
 
             my $status = $res->{status} // 0;
             if (   $status == 301
@@ -145,6 +208,13 @@ sub request ( $self, $method, $url, %opts ) {
             return $res;
         }
 
+        # Security invariant (SEC-09): Do not retry deterministic 599 TLS, symlink, or size-limit errors.
+        if ( $status == 599 ) {
+            my $err_body = $res->{content} // '';
+            return $res
+              if $err_body =~ /(?:\AERROR:|SSL|TLS|certificate|Refusing symlink|exceeded maximum allowed size)/i;
+        }
+
         if ( $attempt < $max_attempts && $self->backoff_base > 0 ) {
             my $delay = $self->backoff_base * ( 2**( $attempt - 1 ) );
             $delay = 60 if $delay > 60;
@@ -172,7 +242,12 @@ sub get_json ( $self, $url, %opts ) {
     if ( !$res->{success} ) {
         my $st  = $res->{status} // 0;
         my $rsn = sanitize_print( $res->{reason} // 'HTTP error' );
-        die "HTTP $st ($rsn) for " . sanitize_print($url) . "\n";
+        # Security invariant (SEC-09): Surface HTTP::Tiny 599 internal/TLS error details.
+        my $detail =
+          ( $st == 599 && defined( $res->{content} ) && length( $res->{content} ) )
+          ? ': ' . sanitize_print( $res->{content} )
+          : '';
+        die "HTTP $st ($rsn)$detail for " . sanitize_print($url) . "\n";
     }
     my $raw = $res->{content} // '';
     my $decoded;
@@ -181,7 +256,8 @@ sub get_json ( $self, $url, %opts ) {
     }
     catch ($e) {
         chomp $e;
-        die "JSON decode failed for " . sanitize_print($url) . ": $e\n";
+        # Security invariant (SEC-15): Sanitize JSON error payload before emitting diagnostics.
+        die "JSON decode failed for " . sanitize_print($url) . ": " . sanitize_print($e) . "\n";
     }
     return $decoded;
 }

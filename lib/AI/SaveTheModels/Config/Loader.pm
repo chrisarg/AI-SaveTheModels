@@ -8,6 +8,7 @@ use v5.36;
 use Moo;
 use JSON::MaybeXS ();
 use Path::Tiny qw(path);
+use Scalar::Util qw(refaddr);
 use YAML::PP;
 
 use AI::SaveTheModels::Config::EngineSpec;
@@ -18,8 +19,15 @@ use AI::SaveTheModels::Security qw(
   assert_not_symlink
   atomic_write_raw
   sanitize_print
+  sysopen_nosymlink_ro
   yaml_escape
 );
+
+# Security invariant (SEC-18): Bound config file size, YAML nesting depth, and expanded
+# node count to prevent OOM DoS from oversized files or exponential alias DAGs.
+my $MAX_CONFIG_BYTES = 16 * 1024 * 1024;
+my $MAX_YAML_NODES   = 100_000;
+my $MAX_YAML_DEPTH   = 64;
 
 my %DRIVER_BY_NAME = (
     'llama.cpp'            => 'LlamaCpp',
@@ -59,20 +67,76 @@ sub _infer_source ($raw) {
     return 'huggingface';
 }
 
+sub _check_yaml_complexity ( $node, $depth = 0, $budget_ref = undef, $stack = undef ) {
+    my $budget = $budget_ref // \( my $cnt = 0 );
+    $stack //= {};
+
+    die "ERROR: YAML configuration exceeds maximum nesting depth ($MAX_YAML_DEPTH).\n"
+      if $depth > $MAX_YAML_DEPTH;
+    die "ERROR: YAML configuration exceeds maximum expanded node budget ($MAX_YAML_NODES).\n"
+      if ++$$budget > $MAX_YAML_NODES;
+
+    my $r = ref($node);
+    return unless $r;
+
+    my $addr = refaddr($node);
+    die "ERROR: Cyclic YAML reference detected in configuration.\n"
+      if $stack->{$addr};
+
+    $stack->{$addr} = 1;
+    if ( $r eq 'HASH' ) {
+        for my $k ( keys %$node ) {
+            _check_yaml_complexity( $node->{$k}, $depth + 1, $budget, $stack );
+        }
+    }
+    elsif ( $r eq 'ARRAY' ) {
+        for my $el (@$node) {
+            _check_yaml_complexity( $el, $depth + 1, $budget, $stack );
+        }
+    }
+    delete $stack->{$addr};
+    return;
+}
+
+sub _slurp_config_file ($file) {
+    assert_not_symlink($file);
+    die "ERROR: Cannot read '$file': file does not exist.\n"
+      unless -e $file;
+    # Security invariant (SEC-11, SEC-18): Open config atomically via O_NOFOLLOW and cap read size.
+    my $fh = sysopen_nosymlink_ro($file);
+    my $sz = -s $fh;
+    if ( defined($sz) && $sz > $MAX_CONFIG_BYTES ) {
+        close $fh;
+        die "ERROR: Config file '$file' exceeds maximum allowed size ($MAX_CONFIG_BYTES bytes).\n";
+    }
+    my $raw_yaml = '';
+    my $n        = read( $fh, $raw_yaml, $MAX_CONFIG_BYTES + 1 );
+    close $fh;
+    die "ERROR: Cannot read '$file': $!\n" unless defined $n;
+    die "ERROR: Config file '$file' exceeds maximum allowed size ($MAX_CONFIG_BYTES bytes).\n"
+      if length($raw_yaml) > $MAX_CONFIG_BYTES;
+    return $raw_yaml;
+}
+
 sub load_file ( $class, $file ) {
     die "ERROR: Config file path is required.\n"
       unless defined $file && length $file;
-    my $p = path($file);
-    die "ERROR: Cannot read '$file': file does not exist.\n"
-      unless $p->exists;
-    my $raw_yaml = $p->slurp_raw;
-    return $class->load_string( $raw_yaml, source_file => $p->stringify );
+    my $raw_yaml = _slurp_config_file($file);
+    return $class->load_string( $raw_yaml, source_file => "$file" );
 }
 
 sub load_string ( $class, $yaml_text, %opts ) {
     my $source_file = $opts{source_file} // '';
-    my $ypp         = YAML::PP->new( boolean => 'perl' );
-    my $cfg         = eval { $ypp->load_string($yaml_text) };
+    die "ERROR: Config YAML exceeds maximum allowed size ($MAX_CONFIG_BYTES bytes).\n"
+      if defined($yaml_text) && length($yaml_text) > $MAX_CONFIG_BYTES;
+
+    # Security invariant (SEC-18): Explicitly enforce fatal cyclic_refs and disallow duplicate keys.
+    my $ypp = YAML::PP->new(
+        boolean        => 'perl',
+        cyclic_refs    => 'fatal',
+        duplicate_keys => 0,
+    );
+    my $cfg = eval { $ypp->load_string($yaml_text) };
     if ($@) {
         die "ERROR: Cannot parse YAML"
           . ( length($source_file) ? " '$source_file'" : '' ) . ": $@";
@@ -86,6 +150,8 @@ sub load_string ( $class, $yaml_text, %opts ) {
 sub from_hashref ( $class, $cfg, %opts ) {
     die "ERROR: Configuration root must be a YAML mapping.\n"
       unless ref($cfg) eq 'HASH';
+
+    _check_yaml_complexity($cfg);
 
     my $source_file = $opts{source_file} // '';
 
@@ -251,10 +317,7 @@ sub append_models ( $class, $config_path, $entries, %opts ) {
     return with_locks(
         [$lock_path],
         sub {
-            assert_not_symlink($config_path);
-            die "ERROR: Cannot read '$config_path': file does not exist.\n"
-              unless -f $config_path;
-            my $orig = path($config_path)->slurp_raw;
+            my $orig = _slurp_config_file($config_path);
 
             my $last_top    = '';
             my $last_top_ln = '';
@@ -313,8 +376,7 @@ sub remove_entries ( $class, $config_path, %opts ) {
     return with_locks(
         [$lock_path],
         sub {
-            assert_not_symlink($config_path);
-            my $orig   = path($config_path)->slurp_raw;
+            my $orig   = _slurp_config_file($config_path);
             my $before = $class->load_string( $orig, source_file => $config_path );
 
             my $nl              = ( $orig =~ /\r\n/ ) ? "\r\n" : "\n";
@@ -351,7 +413,11 @@ sub remove_entries ( $class, $config_path, %opts ) {
 
             my %drop_line;
             my ( @removed_m, @removed_e );
-            my $ypp = YAML::PP->new( boolean => 'perl' );
+            my $ypp = YAML::PP->new(
+                boolean        => 'perl',
+                cyclic_refs    => 'fatal',
+                duplicate_keys => 0,
+            );
 
             for my $sec (@sections) {
                 my $sname = $sec->{name};

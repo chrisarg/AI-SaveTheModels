@@ -9,7 +9,7 @@ use Moo;
 use File::Spec;
 
 use AI::SaveTheModels::Platform qw(is_exe is_win);
-use AI::SaveTheModels::Security qw(sanitize_print);
+use AI::SaveTheModels::Security qw(rel_to_local sanitize_print);
 
 with 'AI::SaveTheModels::Role::Builder';
 
@@ -18,11 +18,16 @@ sub builder_name ($self) { return 'alien'; }
 sub _load_alien_module ( $self, $spec ) {
     my $mod = $spec->alien_module
       or die "ERROR: Engine '" . $spec->id . "' (builder: alien) requires 'alien_module'.\n";
-    die "ERROR: Unsafe Alien module name '" . sanitize_print($mod) . "'\n"
-      unless $mod =~ /\A[A-Za-z_][A-Za-z0-9_:]*(?:::[A-Za-z0-9_]+)*\z/;
+    # Security invariant (SEC-04): Restrict dynamic loading strictly to Alien::* modules
+    # with valid ASCII package syntax and block eval + require path (no string eval).
+    die "ERROR: Unsafe Alien module name '" . sanitize_print($mod)
+      . "' (must be in the Alien::* namespace).\n"
+      unless !ref($mod)
+      && $mod =~ /\AAlien::[A-Za-z_][A-Za-z0-9_]*(?:::[A-Za-z_][A-Za-z0-9_]*)*\z/a;
 
+    ( my $mod_file = "$mod.pm" ) =~ s{::}{/}g;
     local $@;
-    my $ok = eval "require $mod; 1";
+    my $ok = eval { require $mod_file; 1 };
     if ( !$ok ) {
         die "ERROR: Alien module '$mod' is not installed. Install it via:\n  cpanm $mod\n";
     }
@@ -51,8 +56,15 @@ sub resolve_alien_binary ( $self, $spec, $binary_name = undef ) {
     for my $d (@dirs) {
         for my $n (@names) {
             for my $ext (@exts) {
-                my $cand = File::Spec->catfile( $d, "$n$ext" );
-                next if is_win() && $cand =~ /\.(?:bat|cmd)\z/i;
+                # Security invariant (SEC-01): Contain Alien binary resolution strictly inside bin_dir.
+                local $@;
+                my $cand = eval { rel_to_local( $d, "$n$ext" ) };
+                next if $@ || !defined $cand;
+                # Security invariant (SEC-02): Strip Win32 trailing spaces/dots before batch-shim check.
+                if ( is_win() ) {
+                    ( my $trimmed = $cand ) =~ s/[\s.]+\z//;
+                    next if $trimmed =~ /\.(?:bat|cmd)\z/i;
+                }
                 return $cand if is_exe($cand);
             }
         }

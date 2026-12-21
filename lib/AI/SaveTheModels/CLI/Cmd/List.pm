@@ -8,6 +8,8 @@ use v5.36;
 use Moo;
 use CLI::Osprey desc => 'List configured models from ai_config.yaml or locally installed models';
 
+use AI::SaveTheModels::Security qw(sanitize_print);
+
 with 'AI::SaveTheModels::CLI::Role::CommonOpts';
 
 option tiers => (
@@ -39,8 +41,13 @@ sub run ($self) {
     if ( $self->installed ) {
         printf "%-24s %-12s %-18s %s\n", 'ID', 'TYPE', 'ENGINE', 'PATH';
         printf "%-24s %-12s %-18s %s\n", '-' x 24, '-' x 12, '-' x 18, '-' x 40;
+        # Security invariant (SEC-15): Sanitize catalog/config fields before terminal output.
         for my $r (@$rows) {
-            printf "%-24s %-12s %-18s %s\n", $r->{id}, $r->{type}, $r->{engine}, $r->{path};
+            printf "%-24s %-12s %-18s %s\n",
+              sanitize_print( $r->{id} ),
+              sanitize_print( $r->{type} ),
+              sanitize_print( $r->{engine} ),
+              sanitize_print( $r->{path} );
         }
         return 0;
     }
@@ -49,7 +56,11 @@ sub run ($self) {
     printf "%-24s %-11s %-12s %-18s %s\n", '-' x 24, '-' x 11, '-' x 12, '-' x 18, '-' x 38;
     for my $r (@$rows) {
         printf "%-24s %-11s %-12s %-18s %s\n",
-          $r->{id}, $r->{tier}, $r->{kind}, $r->{engine}, $r->{source};
+          sanitize_print( $r->{id} ),
+          sanitize_print( $r->{tier} ),
+          sanitize_print( $r->{kind} ),
+          sanitize_print( $r->{engine} ),
+          sanitize_print( $r->{source} );
     }
     return 0;
 }
